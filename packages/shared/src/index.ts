@@ -429,7 +429,7 @@ export const healthCheckInputSchema = z
       .default('/'),
     interval: lbDurationSchema.optional().default('5s'),
     timeout: lbDurationSchema.optional().default('2s'),
-    /** Status code a healthy backend returns. `null`: any 2xx or 3xx. */
+    /** Status code a healthy backend returns. `null`: any 2xx. */
     expectStatus: z.number().int().min(100).max(599).nullable().optional().default(null),
   })
   .superRefine((hc, ctx) => {
