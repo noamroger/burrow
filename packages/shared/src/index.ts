@@ -57,6 +57,8 @@ export const ERROR_CODES = [
   'CLOUDFLARE_API_ERROR',
   'DNS_CONFLICT',
   'ACCESS_CONFLICT',
+  /** Caddy (local load balancer) refused the configuration; nothing was saved. */
+  'PROXY_CONFIG_REJECTED',
   'INTERNAL_ERROR',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -1209,7 +1211,7 @@ export const logLineSchema = z.object({
   seq: z.number().int(),
   time: z.string(),
   level: logLevelSchema,
-  source: z.enum(['cloudflared', 'burrow']),
+  source: z.enum(['cloudflared', 'caddy', 'burrow']),
   message: z.string(),
   /** Name of the tunnel a cloudflared line comes from (several tunnels can run at once). */
   tunnel: z.string().optional(),

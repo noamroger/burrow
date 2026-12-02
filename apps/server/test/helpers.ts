@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import type { FastifyInstance } from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -148,3 +149,18 @@ export function apiFor(t: TestApp, s: Session): ApiCall {
       ...(payload !== undefined ? { payload: payload as object } : {}),
     });
 }
+
+/**
+ * A real Caddy binary, when one is available (CI downloads it). Set CADDY_PATH
+ * to point at it; otherwise `caddy` on the PATH is used. Tests that need it
+ * are skipped without it.
+ */
+export const CADDY_BIN = (() => {
+  const candidate = process.env.CADDY_PATH || 'caddy';
+  try {
+    execFileSync(candidate, ['version'], { stdio: 'ignore', timeout: 5_000 });
+    return candidate;
+  } catch {
+    return null;
+  }
+})();

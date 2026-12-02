@@ -164,8 +164,8 @@ export function LogViewer({ lines, status, onClear, height = '28rem' }: LogViewe
                 >
                   {line.level}
                 </span>
-                {line.source === 'burrow' ? (
-                  <span className="shrink-0 text-[#d9895f]">[burrow]</span>
+                {line.source !== 'cloudflared' ? (
+                  <span className="shrink-0 text-[#d9895f]">[{line.source}]</span>
                 ) : null}
                 <span className="min-w-0">{line.message}</span>
               </div>

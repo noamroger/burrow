@@ -10,6 +10,8 @@ import { SecretBox } from './lib/secretbox.js';
 import { ApiTokenService } from './services/api-tokens.js';
 import { AuditService } from './services/audit.js';
 import { AuthService } from './services/auth.js';
+import { CaddyService } from './services/caddy.js';
+import type { CaddyAdmin } from './caddy/admin.js';
 import { TwoFactorService } from './services/two-factor.js';
 import { UndoService } from './services/undo.js';
 import { CloudflareService } from './services/cloudflare.js';
@@ -50,6 +52,8 @@ export interface AppContext {
   tunnels: TunnelService;
   logs: LogBuffer;
   supervisors: SupervisorPool;
+  /** Local reverse proxy for load-balanced hosts. */
+  caddy: CaddyService;
   reconciler: Reconciler;
   health: HealthService;
   hosts: HostService;
@@ -74,6 +78,8 @@ export interface ContextOverrides {
   fetch?: typeof fetch;
   cloudflareRetryBaseMs?: number;
   supervisor?: Partial<Pick<SupervisorOptions, 'env' | 'backoff' | 'killTimeoutMs'>>;
+  /** Caddy admin API stand-in. */
+  caddyAdmin?: CaddyAdmin;
   healthTimeoutMs?: number;
   /** Fake Docker API for discovery tests. */
   docker?: DockerApi;
@@ -135,6 +141,15 @@ export function createContext(
     logger: logger.child({ component: 'supervisor' }),
     overrides: overrides.supervisor,
   });
+  const caddy = new CaddyService({
+    binaryPath: config.caddyPath,
+    runtimeDir: config.caddyRuntimeDir,
+    cookieSecret: box.mac('caddy-lb-cookie', 'v1'),
+    logs,
+    logger: logger.child({ component: 'caddy' }),
+    admin: overrides.caddyAdmin,
+    overrides: overrides.supervisor,
+  });
   const reconciler = new Reconciler({
     db,
     settings,
@@ -172,6 +187,7 @@ export function createContext(
     tunnels,
     logs,
     supervisors,
+    caddy,
     reconciler,
     health,
     hosts,
@@ -297,6 +313,12 @@ export class Lifecycle {
   async start(): Promise<void> {
     const { ctx } = this;
     await ctx.maintenance.start();
+    // Caddy first: cloudflared sends load-balanced hosts to its socket.
+    if (await ctx.caddy.init()) {
+      // (The status field is named after cloudflared, the first supervised program.)
+      ctx.logger.info({ version: ctx.caddy.supervisor.status().cloudflaredVersion }, 'Caddy found');
+      await ctx.caddy.start([]);
+    }
     const version = await ctx.supervisors.detectVersion();
     if (version) ctx.logger.info({ version }, 'cloudflared found');
     else
@@ -336,6 +358,7 @@ export class Lifecycle {
     this.timers = [];
     this.ctx.notifications.stop();
     await this.ctx.supervisors.stopAll();
+    await this.ctx.caddy.stop();
     await this.ctx.maintenance.stop();
   }
 
