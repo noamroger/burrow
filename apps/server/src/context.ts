@@ -160,7 +160,16 @@ export function createContext(
     caddy,
   });
   const health = new HealthService(overrides.healthTimeoutMs ?? 5_000);
-  const hosts = new HostService({ db, reconciler, cloudflare, health, audit, tunnels, logger });
+  const hosts = new HostService({
+    db,
+    caddy,
+    reconciler,
+    cloudflare,
+    health,
+    audit,
+    tunnels,
+    logger,
+  });
   const zones = new ZoneService(db, cloudflare);
   const version = readVersion();
   const configIo = new ConfigService({

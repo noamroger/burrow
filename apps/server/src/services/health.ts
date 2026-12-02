@@ -10,7 +10,16 @@ export interface ProbeTarget {
   noTlsVerify: boolean;
   httpHostHeader: string;
   originServerName: string;
+  /**
+   * Probe through Burrow's Caddy (load-balanced hosts): the request goes to
+   * this unix socket, with the public hostname, like cloudflared sends it.
+   * Caddy's 502/503/504 then mean that no backend answered.
+   */
+  viaSocket?: string;
 }
+
+/** Answers of Caddy when no backend could serve the request. */
+const PROXY_DOWN_STATUSES = new Set([502, 503, 504]);
 
 export const UNKNOWN_HEALTH: OriginHealth = {
   state: 'unknown',
@@ -59,6 +68,7 @@ async function probeHttp(target: ProbeTarget, timeoutMs: number): Promise<{ stat
       rejectUnauthorized: !target.noTlsVerify,
       servername: target.originServerName || undefined,
       timeout: timeoutMs,
+      ...(target.viaSocket ? { socketPath: target.viaSocket } : {}),
     },
     headersTimeout: timeoutMs,
     bodyTimeout: timeoutMs,
@@ -124,6 +134,15 @@ export async function probeOrigin(target: ProbeTarget, timeoutMs = 5_000): Promi
   try {
     if (scheme === 'http' || scheme === 'https') {
       const { statusCode } = await probeHttp(target, timeoutMs);
+      if (target.viaSocket && PROXY_DOWN_STATUSES.has(statusCode)) {
+        return {
+          state: 'down',
+          statusCode,
+          latencyMs: Math.round(performance.now() - started),
+          error: 'No backend answered (load balancer error)',
+          checkedAt,
+        };
+      }
       return {
         state: 'up',
         statusCode,

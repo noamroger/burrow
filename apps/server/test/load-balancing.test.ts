@@ -153,6 +153,15 @@ describe('hosts with several backends, without Caddy', () => {
       loadBalancing: { policy: 'first' },
     });
     expect(plain.statusCode).toBe(201);
+
+    const status = await api('GET', `/api/hosts/${plain.json<ProxyHost>().id}/upstreams`);
+    expect(status.json()).toEqual({
+      mode: 'direct',
+      available: false,
+      upstreams: [
+        { url: 'http://a:80', address: 'a:80', state: 'unknown', activeRequests: 0, fails: 0 },
+      ],
+    });
   });
 });
 

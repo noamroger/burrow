@@ -2,6 +2,7 @@ import {
   proxyHostInputSchema,
   SERVICE_TEMPLATES,
   type OriginHealth,
+  type UpstreamStatusList,
   type ProxyHost,
   type ProxyHostList,
   type ServiceTemplateList,
@@ -47,5 +48,10 @@ export async function hostRoutes(app: FastifyInstance, ctx: AppContext): Promise
   app.post('/api/hosts/:id/check', async (req): Promise<OriginHealth> => {
     const { id } = idParams.parse(req.params);
     return ctx.hosts.check(id);
+  });
+
+  app.get('/api/hosts/:id/upstreams', async (req): Promise<UpstreamStatusList> => {
+    const { id } = idParams.parse(req.params);
+    return ctx.hosts.upstreamStatus(id);
   });
 }

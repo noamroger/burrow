@@ -331,6 +331,15 @@ const ops: Operation[] = [
     summary: 'Probe the origin now',
     response: s.originHealthSchema,
   },
+  {
+    method: 'get',
+    path: '/api/hosts/{id}/upstreams',
+    tag: 'Proxy hosts',
+    summary: 'Live state of the backends',
+    description:
+      "As seen by Burrow's load balancer (Caddy): `up` gets traffic, `down` failed its health check or a recent request, `unknown` when nothing tells (one backend without health check, Caddy not running, or a host routed directly). `activeRequests` are the requests in flight.",
+    response: s.upstreamStatusListSchema,
+  },
   /* ---- maintenance ---- */
   {
     method: 'put',
