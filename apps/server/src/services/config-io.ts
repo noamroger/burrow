@@ -16,6 +16,7 @@ import { nowIso } from '../lib/time.js';
 import type { CloudflareService } from './cloudflare.js';
 import type { Reconciler } from './reconciler.js';
 import type { TunnelService } from './tunnel.js';
+import { hostLoadBalancing, hostUpstreams, resolveBackends } from './upstreams.js';
 
 export interface ConfigServiceOptions {
   db: Db;
@@ -33,6 +34,8 @@ type HostValues = Pick<
   | 'zoneId'
   | 'hostname'
   | 'service'
+  | 'upstreams'
+  | 'loadBalancing'
   | 'path'
   | 'tunnelId'
   | 'enabled'
@@ -118,6 +121,8 @@ export class ConfigService {
               ? { tunnel: tunnelNames.get(h.tunnelId)! }
               : {}),
             service: h.service,
+            upstreams: hostUpstreams(h),
+            loadBalancing: hostLoadBalancing(h),
             path: h.path,
             enabled: h.enabled,
             options: {
@@ -261,7 +266,11 @@ export class ConfigService {
         subdomain: h.subdomain,
         zoneId,
         hostname,
-        service: h.service,
+        // One backend is the service (which wins if someone edited only that field).
+        ...resolveBackends({
+          ...h,
+          upstreams: h.upstreams && h.upstreams.length > 1 ? h.upstreams : undefined,
+        }),
         path: h.path,
         tunnelId: tunnelFor(h.tunnel),
         enabled: h.enabled,

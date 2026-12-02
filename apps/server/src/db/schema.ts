@@ -4,7 +4,14 @@
  *
  * Timestamps are ISO 8601 strings; booleans are stored as 0/1 integers.
  */
-import type { AuditDetails, HostHome, MaintenancePage, NotificationEvent } from '@burrow/shared';
+import type {
+  AuditDetails,
+  HostHome,
+  LoadBalancing,
+  MaintenancePage,
+  NotificationEvent,
+  Upstream,
+} from '@burrow/shared';
 import type { UndoSpec } from '../services/undo-spec.js';
 import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
@@ -135,7 +142,20 @@ export const proxyHosts = sqliteTable(
     subdomain: text('subdomain').notNull(),
     zoneId: text('zone_id').notNull(),
     hostname: text('hostname').notNull(),
+    /** Origin URL; with several backends, always the first of `upstreams`. */
     service: text('service').notNull(),
+    /** Backends (Upstream JSON array), at least one: the service. Load balanced by Caddy. */
+    upstreams: text('upstreams', { mode: 'json' })
+      .$type<Upstream[]>()
+      .notNull()
+      .default(sql`'[]'`),
+    /** LoadBalancing JSON: policy and health check. */
+    loadBalancing: text('load_balancing', { mode: 'json' })
+      .$type<LoadBalancing>()
+      .notNull()
+      .default(
+        sql`'{"policy":"round_robin","healthCheck":{"enabled":false,"path":"/","interval":"5s","timeout":"2s","expectStatus":null}}'`,
+      ),
     path: text('path').notNull().default(''),
     /** Tunnel the host is published through. NULL means "the default tunnel" (assigned on next sync). */
     tunnelId: integer('tunnel_id').references(() => tunnels.id, { onDelete: 'set null' }),

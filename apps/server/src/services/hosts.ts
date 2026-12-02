@@ -29,6 +29,7 @@ import { keyOfRule } from './ingress.js';
 import { isOwnedRecord, tunnelTarget } from './plan.js';
 import type { Reconciler, SyncScopeItem } from './reconciler.js';
 import type { TunnelService } from './tunnel.js';
+import { hostLoadBalancing, hostUpstreams, resolveBackends } from './upstreams.js';
 
 /** Who owns a host: the user (`manual`) or a container's labels (`docker`). */
 export interface HostOrigin {
@@ -85,6 +86,8 @@ export class HostService {
       tunnelName: tName,
       hostname: row.hostname,
       service: row.service,
+      upstreams: hostUpstreams(row),
+      loadBalancing: hostLoadBalancing(row),
       path: row.path,
       enabled: row.enabled,
       options: {
@@ -124,6 +127,8 @@ export class HostService {
       zoneId: row.zoneId,
       ...(row.tunnelId !== null ? { tunnelId: row.tunnelId } : {}),
       service: row.service,
+      upstreams: hostUpstreams(row),
+      loadBalancing: hostLoadBalancing(row),
       path: row.path,
       enabled: row.enabled,
       options: {
@@ -229,13 +234,14 @@ export class HostService {
     hostname: string,
     path: string,
     tunnelId: number | null,
+    current?: ProxyHostRow,
   ) {
     return {
       subdomain: input.subdomain,
       tunnelId,
       zoneId: input.zoneId,
       hostname,
-      service: input.service,
+      ...resolveBackends(input, current),
       path,
       enabled: input.enabled,
       noTlsVerify: input.options.noTLSVerify,
@@ -316,7 +322,7 @@ export class HostService {
     this.opts.db
       .update(proxyHosts)
       .set({
-        ...this.values(input, hostname, path, this.resolveTunnel(input, before.tunnelId)),
+        ...this.values(input, hostname, path, this.resolveTunnel(input, before.tunnelId), before),
         ...(managed ? { sourceRef: managed.ref } : {}),
         syncStatus: 'pending',
         updatedAt: nowIso(),
@@ -337,7 +343,11 @@ export class HostService {
       throw failure;
     }
     const after = this.getRow(id);
-    const changes = diff(this.toInput(before), this.toInput(after));
+    // A single backend is the service: its change is already listed as `service`.
+    const single = hostUpstreams(before).length === 1 && hostUpstreams(after).length === 1;
+    const changes = diff(this.toInput(before), this.toInput(after)).filter(
+      (c) => !(single && c.field === 'upstreams'),
+    );
     if (changes.length > 0) {
       this.opts.audit.record(actorFor(by, managed), 'host.update', hostname + path, {
         details: { changes },

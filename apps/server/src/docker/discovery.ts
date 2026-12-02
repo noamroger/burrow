@@ -93,7 +93,7 @@ function inputSignature(d: Desired, row?: ProxyHostRow): string {
   return signature({
     hostname: d.spec.hostname,
     path: d.input.path,
-    service: d.input.service,
+    service: d.input.service ?? '',
     // No burrow.tunnel label: whatever tunnel the host is on is fine.
     tunnelId: d.input.tunnelId ?? row?.tunnelId,
     noTlsVerify: d.input.options.noTLSVerify,

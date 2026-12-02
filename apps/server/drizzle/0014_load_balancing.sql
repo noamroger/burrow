@@ -1,0 +1,3 @@
+ALTER TABLE `proxy_hosts` ADD `upstreams` text DEFAULT '[]' NOT NULL;--> statement-breakpoint
+ALTER TABLE `proxy_hosts` ADD `load_balancing` text DEFAULT '{"policy":"round_robin","healthCheck":{"enabled":false,"path":"/","interval":"5s","timeout":"2s","expectStatus":null}}' NOT NULL;--> statement-breakpoint
+UPDATE `proxy_hosts` SET `upstreams` = json_array(json_object('url', `service`, 'weight', 1));
