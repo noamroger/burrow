@@ -43,10 +43,14 @@ When you remove the service, Burrow removes the route and the DNS record.
 ## Features
 
 - **One image, everything inside**: web UI, API, the official `cloudflared`
-  binary and a SQLite database. Multi-arch (amd64 and arm64, so it runs on a
+  and Caddy binaries and a SQLite database. Multi-arch (amd64 and arm64, so it runs on a
   Raspberry Pi).
 - **Proxy hosts in a few clicks**: subdomain, domain, internal URL. Optional
   path, `noTLSVerify`, `httpHostHeader` and `originServerName` settings.
+- **Several backends per host**: spread the traffic over 2 to 16 copies of a
+  service (round robin with weights, failover, fewest active requests, per
+  visitor IP or with a sticky cookie), with health checks that take a stopped
+  backend out of rotation within seconds and a live status dot per backend.
 - **Private hosts with Zero Trust**: tick "Require sign-in" and list who may
   open a service (emails or whole email domains). Burrow creates the
   Cloudflare Access application and policy, so visitors sign in with a
@@ -348,6 +352,48 @@ Cloudflare can also render RDP in the browser, but that needs a private
 network route and an Access "target" rather than a public route, which
 Burrow does not set up yet: RDP hosts use `cloudflared access rdp`.
 
+## Several backends and load balancing
+
+An HTTP or HTTPS host can have up to 16 backends. Open **Backends & load
+balancing** in the host form, add the other addresses (same scheme, no path)
+and give each one a weight if some should get more traffic. Then pick how
+requests are shared:
+
+| Policy                 | What it does                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------- |
+| Round robin (default)  | Each backend in turn. With weights, `3, 1, 1` sends 3 requests in 5 to the first |
+| Failover               | Always the first backend, the next ones only take over when it is down           |
+| Fewest active requests | The backend with the fewest requests in flight                                   |
+| Same visitor (IP)      | A visitor always reaches the same backend (from Cloudflare's `CF-Connecting-IP`) |
+| Sticky sessions        | Same, with a `burrow_lb` cookie, for visitors behind a shared IP                 |
+
+**Health checks** (optional): Caddy asks every backend for a path (`/` by
+default) every 5 seconds and stops sending traffic to one that does not
+answer with a 2xx status (or the status you set) within 2 seconds. It gets
+traffic again as soon as it answers. Even without health checks, a request
+that cannot reach a backend is retried on the next one, and that backend is
+skipped for 30 seconds. The hosts list shows a green or red dot per backend,
+refreshed every few seconds, and the host's uptime is checked through the
+load balancer, so it stays up while one backend is.
+
+The original `Host` header, the visitor IP (`X-Forwarded-For`,
+`CF-Connecting-IP`) and websockets reach the backends unchanged. `noTLSVerify`,
+`originServerName` and `httpHostHeader` apply to every backend.
+
+How it works: hosts with an `http://` or `https://` service go through a
+[Caddy](https://caddyserver.com) server inside the container, between
+`cloudflared` and your services. Burrow writes Caddy's whole configuration
+from its database on every change and checks it before saving: if Caddy
+refuses it, nothing is saved and the form shows why. Caddy listens on unix
+sockets in a private folder of the container, its admin API too, so no port
+is added and nothing outside the container can reach it, even with
+`network_mode: host`.
+
+A host keeps the plain `cloudflared` route it always had (a single backend,
+no health checks) when its tunnel's connector runs on another machine, when
+it keeps options imported from a tunnel made in the Cloudflare dashboard, or
+for SSH, RDP and TCP services. The form says so.
+
 ## Monitoring and status badges
 
 Burrow checks every enabled host every minute (`HEALTHCHECK_INTERVAL_SECONDS`)
@@ -527,6 +573,8 @@ optional:
 | `MAINTENANCE_ORIGIN`           | `http://127.0.0.1:8081`       | URL cloudflared uses to reach it                                                                                                                                                          |
 | `HEALTHCHECK_INTERVAL_SECONDS` | `60`                          | How often each host is checked (`0` turns the checks and the uptime history off)                                                                                                          |
 | `MONITORING_RETENTION_DAYS`    | `30`                          | How long check results are kept (1 to 365 days)                                                                                                                                           |
+| `CADDY_PATH`                   | `/usr/local/bin/caddy`        | Caddy binary used for hosts with several backends. Empty: every host is published directly by `cloudflared` (no load balancing).                                                          |
+| `CADDY_RUNTIME_DIR`            | `/tmp/burrow-caddy`           | Private folder (mode 0700) for Caddy's sockets and configuration, rewritten at every start.                                                                                               |
 | `PUID` / `PGID`                | `1000`                        | User and group ids Burrow runs as. On start, Burrow makes `/data` belong to them (you never need to `chown` it).                                                                          |
 
 All data lives in `/data` (SQLite database and secret key). Back up this
@@ -667,7 +715,9 @@ allow only your own email.
                 │
                 └─ supervises ─▶ cloudflared ═══ outbound tunnel ═══▶ Cloudflare edge ◀─ visitors
                                      │
-                                     └─▶ your services (Docker network, LAN, Tailscale)
+                                     ├─▶ your services (Docker network, LAN, Tailscale)
+                                     │
+                                     └─ unix socket ─▶ Caddy ─▶ backend 1, backend 2… (HTTP hosts)
 ```
 
 Burrow creates a **remotely managed** tunnel: the routes are stored on
@@ -722,6 +772,7 @@ recovery codes), password reset with `docker exec`, activity log with undo.
 - [x] Homepage dashboard with icons
 - [x] Two-step verification (TOTP, passkeys) and a password reset script
 - [x] Activity log with undo
+- [x] Several backends per host with load balancing and health checks
 - [ ] French translation
 
 Ideas and votes are welcome in the

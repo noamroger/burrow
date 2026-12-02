@@ -47,6 +47,25 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/
   $BURROW/api/hosts
 ```
 
+Spread a service over three backends, the first one getting half the
+traffic, with health checks. `GET /api/hosts/{id}/upstreams` then reports
+each backend as `up` or `down`, with its requests in flight:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d "{\"subdomain\":\"app\",\"zoneId\":\"$ZONE\",
+       \"upstreams\":[{\"url\":\"http://10.0.0.11:3000\",\"weight\":2},
+                    {\"url\":\"http://10.0.0.12:3000\"},{\"url\":\"http://10.0.0.13:3000\"}],
+       \"loadBalancing\":{\"policy\":\"round_robin\",
+                        \"healthCheck\":{\"enabled\":true,\"path\":\"/health\",\"interval\":\"5s\"}}}" \
+  $BURROW/api/hosts
+```
+
+Policies: `round_robin`, `first`, `least_conn`, `ip_hash`, `cookie`. The
+`service` field can be left out: it is the first backend. If the
+load balancer refuses the configuration, the answer is
+`422 PROXY_CONFIG_REJECTED` and nothing is saved.
+
 Back up the configuration every night (no secrets in the file):
 
 ```bash

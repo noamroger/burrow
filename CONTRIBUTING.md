@@ -86,6 +86,23 @@ In the setup wizard, paste any token of 20+ characters; tokens containing
 `invalid` are rejected, which is handy to test error paths. `CLOUDFLARED_PATH` is resolved relative to `apps/server`, where the
 `dev` script runs. `.data/` is git-ignored; delete it to start from scratch.
 
+### Load balancing and Caddy
+
+Without a Caddy binary, Burrow publishes every host directly (no several
+backends, no health checks), and the tests that need a real Caddy are
+skipped. To work on load balancing, download the
+[official release](https://github.com/caddyserver/caddy/releases) matching
+`CADDY_VERSION` in the Dockerfile, then:
+
+```sh
+CADDY_PATH=/path/to/caddy pnpm dev:mock
+CADDY_PATH=/path/to/caddy pnpm --filter @burrow/server test   # includes test/caddy-integration.test.ts
+```
+
+The integration test starts a real Caddy and fake backends, and checks the
+policies, failover, health checks (a stopped backend must turn red within
+15 s) and websockets. CI downloads the pinned version for it.
+
 ### Run against a real Cloudflare account
 
 Use a test zone if you can. Create an API token with the permissions listed in
