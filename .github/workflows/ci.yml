@@ -109,6 +109,7 @@ jobs:
           docker top burrow -o pid,uid,args
           test "$(docker top burrow -o pid,uid,args | awk '$3 == "node" { print $2 }')" = "1000"
           docker exec burrow cloudflared --version
+          docker exec burrow caddy version
           # Password reset script: runs as the data owner, never leaves root-owned files.
           curl -fsS -X POST -H 'content-type: application/json' \
             -d '{"email":"ci@example.com","password":"correct horse battery staple"}' \

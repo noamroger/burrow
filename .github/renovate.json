@@ -17,10 +17,10 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Pinned binaries in the Dockerfile (cloudflared, tini)",
+      "description": "Pinned binaries in the Dockerfile (cloudflared, Caddy, tini)",
       "managerFilePatterns": ["/(^|/)Dockerfile$/"],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>[a-z-]+?) depName=(?<depName>[^\\s]+?)(?: versioning=(?<versioning>[^\\s]+?))?\\s+ARG [A-Z_]+_VERSION=(?<currentValue>[^\\s]+)"
+        "# renovate: datasource=(?<datasource>[a-z-]+?) depName=(?<depName>[^\\s]+?)(?: versioning=(?<versioning>[^\\s]+?))?(?: extractVersion=(?<extractVersion>[^\\s]+?))?\\s+ARG [A-Z_]+_VERSION=(?<currentValue>[^\\s]+)"
       ]
     }
   ],
@@ -55,13 +55,13 @@
       "pinDigests": true
     },
     {
-      "description": "cloudflared and tini: the SHA-256 checksums in the Dockerfile must be updated too",
+      "description": "cloudflared, Caddy and tini: the checksums in the Dockerfile must be updated too",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["Dockerfile"],
       "automerge": false,
       "labels": ["dependencies", "docker"],
       "prBodyNotes": [
-        "⚠️ **Update the checksums before merging.** The Docker build verifies SHA-256 checksums and will fail until they match. For cloudflared run `docker/update-cloudflared.sh` on this branch and commit the result (see CONTRIBUTING.md). For tini, copy the values from the `*.sha256sum` assets of the release."
+        "⚠️ **Update the checksums before merging.** The Docker build verifies the checksums and will fail until they match. For cloudflared run `docker/update-cloudflared.sh`, for Caddy `docker/update-caddy.sh`, on this branch and commit the result (see CONTRIBUTING.md). For tini, copy the values from the `*.sha256sum` assets of the release."
       ]
     }
   ]
