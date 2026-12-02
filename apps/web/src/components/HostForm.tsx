@@ -18,8 +18,12 @@ import {
   TEMPLATE_CATEGORIES,
   TEMPORARY_DURATIONS,
   DEFAULT_HOST_HOME,
+  DEFAULT_LOAD_BALANCING,
+  LB_POLICIES,
+  MAX_UPSTREAMS,
   templateServiceUrl,
   type AccessSessionDuration,
+  type LbPolicy,
   type ServiceTemplate,
   type ProxyHost,
   type ProxyHostInput,
@@ -28,12 +32,13 @@ import {
 } from '@burrow/shared';
 import { isApiError } from '../api/client';
 import { t } from '../i18n';
+import { cn } from '../lib/cn';
 import { errorMessage } from '../lib/errors';
 import { formatMinutes, formatRelative } from '../lib/format';
 import { fieldErrors } from '../lib/zod';
 import { Icon } from './Icon';
 import { Alert } from './ui/Alert';
-import { Button } from './ui/Button';
+import { Button, IconButton } from './ui/Button';
 import { Checkbox, describedBy, Field, Input, Select, Textarea } from './ui/Field';
 
 export interface HostFormValues {
@@ -41,7 +46,19 @@ export interface HostFormValues {
   /** Burrow tunnel id as a string; '' keeps the current (or default) tunnel. */
   tunnelId: string;
   zoneId: string;
+  /** First backend. */
   service: string;
+  /** Weight of the first backend, as typed. */
+  serviceWeight: string;
+  /** Backends after the first one. */
+  backends: Array<{ url: string; weight: string }>;
+  lbPolicy: LbPolicy;
+  hcEnabled: boolean;
+  hcPath: string;
+  hcInterval: string;
+  hcTimeout: string;
+  /** '' for any 2xx. */
+  hcExpectStatus: string;
   path: string;
   enabled: boolean;
   noTLSVerify: boolean;
@@ -92,6 +109,7 @@ export function initialValues(host: ProxyHost | undefined, zones: Zone[]): HostF
       tunnelId: host.tunnelId !== null ? String(host.tunnelId) : '',
       zoneId: host.zoneId,
       service: host.service,
+      ...backendValues(host),
       path: host.path,
       enabled: host.enabled,
       noTLSVerify: host.options.noTLSVerify,
@@ -116,6 +134,7 @@ export function initialValues(host: ProxyHost | undefined, zones: Zone[]): HostF
     tunnelId: '',
     zoneId: zones[0]?.id ?? '',
     service: '',
+    ...backendValues(undefined),
     path: '',
     enabled: true,
     noTLSVerify: false,
@@ -134,6 +153,35 @@ export function initialValues(host: ProxyHost | undefined, zones: Zone[]): HostF
     homeIcon: '',
     homeGroup: '',
   };
+}
+
+/** Backends and load balancing fields of the form. */
+function backendValues(host: ProxyHost | undefined) {
+  const lb = host?.loadBalancing ?? DEFAULT_LOAD_BALANCING;
+  return {
+    serviceWeight: String(host?.upstreams[0]?.weight ?? 1),
+    backends: (host?.upstreams ?? [])
+      .slice(1)
+      .map((u) => ({ url: u.url, weight: String(u.weight) })),
+    lbPolicy: lb.policy,
+    hcEnabled: lb.healthCheck.enabled,
+    hcPath: lb.healthCheck.path,
+    hcInterval: lb.healthCheck.interval,
+    hcTimeout: lb.healthCheck.timeout,
+    hcExpectStatus: lb.healthCheck.expectStatus !== null ? String(lb.healthCheck.expectStatus) : '',
+  };
+}
+
+/** True for services the load balancer can handle (and for an empty field, still to be typed). */
+export function isLoadBalanceable(service: string): boolean {
+  const v = service.trim();
+  return v === '' || /^https?:\/\//i.test(v);
+}
+
+/** A typed weight: empty means 1; anything else must be a whole number (the schema checks the range). */
+function parseWeight(value: string): number {
+  const v = value.trim();
+  return v === '' ? 1 : /^\d+$/.test(v) ? Number(v) : NaN;
 }
 
 /**
@@ -162,6 +210,26 @@ export function toInput(values: HostFormValues): ProxyHostInput {
     ...(values.tunnelId ? { tunnelId: Number(values.tunnelId) } : {}),
     zoneId: values.zoneId,
     service: values.service,
+    ...(/^https?:\/\//i.test(values.service.trim())
+      ? {
+          upstreams: [
+            { url: values.service, weight: parseWeight(values.serviceWeight) },
+            ...values.backends.map((b) => ({ url: b.url, weight: parseWeight(b.weight) })),
+          ],
+          loadBalancing: {
+            policy: values.lbPolicy,
+            healthCheck: {
+              enabled: values.hcEnabled,
+              path: values.hcPath,
+              interval: values.hcInterval,
+              timeout: values.hcTimeout,
+              expectStatus: values.hcExpectStatus.trim()
+                ? Number(values.hcExpectStatus.trim())
+                : null,
+            },
+          },
+        }
+      : {}),
     path: values.path,
     enabled: values.enabled,
     options: {
@@ -226,6 +294,11 @@ export function validateHost(values: HostFormValues): Record<string, string> {
   if (errors.subdomain && values.subdomain.trim() === '')
     errors.subdomain = t('host.subdomainRequired');
   if (errors.service && values.service.trim() === '') errors.service = t('host.serviceRequired');
+  // The first backend is the service field.
+  if (!errors.service && errors['upstreams.0.url']) errors.service = errors['upstreams.0.url'];
+  for (const key of Object.keys(errors)) {
+    if (/^upstreams\.\d+\.weight$/.test(key)) errors[key] = t('host.lb.weightInvalid');
+  }
   return errors;
 }
 
@@ -407,6 +480,16 @@ export function HostForm({ host, zones, tunnels = [], onSubmit, onCancel }: Host
 
       {isNonHttpService(values.service) ? (
         <NonHttpHelp hostname={fqdn || 'host.example.com'} service={values.service} />
+      ) : null}
+
+      {isLoadBalanceable(values.service) ? (
+        <LoadBalancingSection
+          id={id}
+          values={values}
+          setValues={setValues}
+          errors={errors}
+          directReason={host?.proxy.mode === 'direct' ? host.proxy.reason : null}
+        />
       ) : null}
 
       {tunnels.length > 1 ? (
@@ -669,6 +752,306 @@ export function HostForm({ host, zones, tunnels = [], onSubmit, onCancel }: Host
         </Button>
       </div>
     </form>
+  );
+}
+
+/** Extra backends, policy and health check (http/https services only). */
+function LoadBalancingSection({
+  id,
+  values,
+  setValues,
+  errors,
+  directReason,
+}: {
+  id: (name: string) => string;
+  values: HostFormValues;
+  setValues: (update: (v: HostFormValues) => HostFormValues) => void;
+  errors: Record<string, string>;
+  /** Set when the host is routed directly (no load balancer for it). */
+  directReason: string | null;
+}) {
+  const count = values.backends.length + 1;
+  const weighted = values.lbPolicy === 'round_robin';
+  const sectionError = errors.upstreams;
+  const hcError = (field: string) => errors[`loadBalancing.healthCheck.${field}`];
+  const open = values.backends.length > 0 || values.hcEnabled || values.lbPolicy !== 'round_robin';
+
+  const setBackend = (index: number, patch: Partial<{ url: string; weight: string }>) =>
+    setValues((v) => ({
+      ...v,
+      backends: v.backends.map((b, i) => (i === index ? { ...b, ...patch } : b)),
+    }));
+  const set = <K extends keyof HostFormValues>(key: K, value: HostFormValues[K]) =>
+    setValues((v) => ({ ...v, [key]: value }));
+
+  return (
+    <details className="group rounded-lg border border-border" open={open || undefined}>
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium text-fg select-none">
+        <span className="inline-flex items-center gap-1.5">
+          <Icon name="sync" size={14} className="text-accent" />
+          {t('host.lb.legend')}
+          <span className="font-normal text-fg-muted">
+            ·{' '}
+            {count > 1
+              ? t('host.lb.summaryMany', {
+                  count,
+                  policy: t(`host.lb.policy.${values.lbPolicy}`),
+                })
+              : t('host.lb.summaryOne')}
+          </span>
+        </span>
+        <Icon
+          name="chevronDown"
+          className="text-fg-muted transition-transform group-open:rotate-180"
+        />
+      </summary>
+      <div className="space-y-4 border-t border-border px-3.5 py-4">
+        {directReason ? (
+          <Alert tone="warning">{t('host.lb.direct', { reason: directReason })}</Alert>
+        ) : null}
+        <p className="text-xs leading-relaxed text-fg-muted">{t('host.lb.intro')}</p>
+
+        <div className="space-y-2.5">
+          <BackendRow
+            id={id('backend-0')}
+            label={t('host.lb.first')}
+            url={values.service}
+            weight={values.serviceWeight}
+            weighted={weighted && count > 1}
+            urlReadOnly
+            urlError={undefined}
+            weightError={errors['upstreams.0.weight']}
+            onWeight={(w) => set('serviceWeight', w)}
+          />
+          {values.backends.map((b, i) => (
+            <BackendRow
+              key={i}
+              id={id(`backend-${i + 1}`)}
+              label={t('host.lb.backend', { n: i + 2 })}
+              url={b.url}
+              weight={b.weight}
+              weighted={weighted}
+              urlError={errors[`upstreams.${i + 1}.url`]}
+              weightError={errors[`upstreams.${i + 1}.weight`]}
+              onUrl={(url) => setBackend(i, { url })}
+              onWeight={(weight) => setBackend(i, { weight })}
+              removeLabel={t('host.lb.remove', { n: i + 2 })}
+              onRemove={() =>
+                setValues((v) => ({ ...v, backends: v.backends.filter((_, j) => j !== i) }))
+              }
+            />
+          ))}
+          {sectionError ? (
+            <p className="text-xs font-medium text-danger" role="alert">
+              {sectionError}
+            </p>
+          ) : null}
+          {count < MAX_UPSTREAMS ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="plus"
+              onClick={() =>
+                setValues((v) => ({ ...v, backends: [...v.backends, { url: '', weight: '1' }] }))
+              }
+            >
+              {t('host.lb.add')}
+            </Button>
+          ) : null}
+        </div>
+
+        {count > 1 ? (
+          <>
+            <Field
+              id={id('lbPolicy')}
+              label={t('host.lb.policy')}
+              hint={t(`host.lb.policyHint.${values.lbPolicy}`)}
+            >
+              <Select
+                id={id('lbPolicy')}
+                value={values.lbPolicy}
+                onChange={(e) => set('lbPolicy', e.target.value as LbPolicy)}
+                aria-describedby={describedBy(id('lbPolicy'), { hint: true })}
+              >
+                {LB_POLICIES.map((p) => (
+                  <option key={p} value={p}>
+                    {t(`host.lb.policy.${p}`)}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            {/^https:\/\//i.test(values.service.trim()) ? (
+              <p className="text-xs text-fg-muted">{t('host.lb.tlsNote')}</p>
+            ) : null}
+          </>
+        ) : null}
+
+        <Checkbox
+          id={id('hcEnabled')}
+          checked={values.hcEnabled}
+          onChange={(e) => set('hcEnabled', e.target.checked)}
+          label={t('host.lb.healthCheck')}
+          description={t('host.lb.healthCheckHint')}
+        />
+        {values.hcEnabled ? (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field id={id('hcPath')} label={t('host.lb.hcPath')} error={hcError('path')}>
+              <Input
+                id={id('hcPath')}
+                value={values.hcPath}
+                onChange={(e) => set('hcPath', e.target.value)}
+                placeholder="/health"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono"
+                aria-invalid={!!hcError('path')}
+              />
+            </Field>
+            <Field
+              id={id('hcExpectStatus')}
+              label={t('host.lb.hcExpectStatus')}
+              aside={t('common.optional')}
+              error={hcError('expectStatus')}
+            >
+              <Input
+                id={id('hcExpectStatus')}
+                value={values.hcExpectStatus}
+                onChange={(e) => set('hcExpectStatus', e.target.value)}
+                placeholder={t('host.lb.hcExpectStatusPlaceholder')}
+                inputMode="numeric"
+                autoComplete="off"
+                aria-invalid={!!hcError('expectStatus')}
+              />
+            </Field>
+            <Field
+              id={id('hcInterval')}
+              label={t('host.lb.hcInterval')}
+              hint={t('host.lb.durationHint')}
+              error={hcError('interval')}
+            >
+              <Input
+                id={id('hcInterval')}
+                value={values.hcInterval}
+                onChange={(e) => set('hcInterval', e.target.value)}
+                placeholder="5s"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono"
+                aria-invalid={!!hcError('interval')}
+                aria-describedby={describedBy(id('hcInterval'), {
+                  hint: true,
+                  error: hcError('interval'),
+                })}
+              />
+            </Field>
+            <Field id={id('hcTimeout')} label={t('host.lb.hcTimeout')} error={hcError('timeout')}>
+              <Input
+                id={id('hcTimeout')}
+                value={values.hcTimeout}
+                onChange={(e) => set('hcTimeout', e.target.value)}
+                placeholder="2s"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono"
+                aria-invalid={!!hcError('timeout')}
+              />
+            </Field>
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
+/** One backend: URL, weight (round robin) and a remove button. */
+function BackendRow({
+  id,
+  label,
+  url,
+  weight,
+  weighted,
+  urlReadOnly = false,
+  urlError,
+  weightError,
+  onUrl,
+  onWeight,
+  removeLabel,
+  onRemove,
+}: {
+  id: string;
+  label: string;
+  url: string;
+  weight: string;
+  weighted: boolean;
+  urlReadOnly?: boolean;
+  urlError: string | undefined;
+  weightError: string | undefined;
+  onUrl?: (url: string) => void;
+  onWeight: (weight: string) => void;
+  removeLabel?: string;
+  onRemove?: () => void;
+}) {
+  const error = urlError ?? weightError;
+  return (
+    <div>
+      <div className="flex items-end gap-2">
+        <div className="min-w-0 flex-1">
+          <label htmlFor={`${id}-url`} className="mb-1 block text-xs font-medium text-fg-muted">
+            {label}
+          </label>
+          <Input
+            id={`${id}-url`}
+            value={url}
+            onChange={(e) => onUrl?.(e.target.value)}
+            readOnly={urlReadOnly}
+            tabIndex={urlReadOnly ? -1 : undefined}
+            placeholder="http://192.168.1.21:8080"
+            inputMode="url"
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            className={cn('font-mono', urlReadOnly && 'bg-surface-2 text-fg-muted')}
+            aria-invalid={!!urlError}
+            aria-describedby={error ? `${id}-error` : undefined}
+          />
+        </div>
+        {weighted ? (
+          <div className="w-20 shrink-0">
+            <label
+              htmlFor={`${id}-weight`}
+              className="mb-1 block text-xs font-medium text-fg-muted"
+              title={t('host.lb.weightHint')}
+            >
+              {t('host.lb.weight')}
+            </label>
+            <Input
+              id={`${id}-weight`}
+              value={weight}
+              onChange={(e) => onWeight(e.target.value)}
+              inputMode="numeric"
+              autoComplete="off"
+              aria-invalid={!!weightError}
+              aria-describedby={error ? `${id}-error` : undefined}
+            />
+          </div>
+        ) : null}
+        {onRemove ? (
+          <IconButton
+            icon="trash"
+            label={removeLabel ?? label}
+            onClick={onRemove}
+            className="shrink-0"
+          />
+        ) : (
+          <span className="w-10 shrink-0" aria-hidden />
+        )}
+      </div>
+      {error ? (
+        <p id={`${id}-error`} className="mt-1.5 text-xs font-medium text-danger" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

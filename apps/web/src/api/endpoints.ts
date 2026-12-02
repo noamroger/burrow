@@ -49,6 +49,7 @@ import {
   logListSchema,
   meResponseSchema,
   originHealthSchema,
+  upstreamStatusListSchema,
   proxyHostListSchema,
   proxyHostSchema,
   setupStatusSchema,
@@ -270,6 +271,7 @@ export const hostsApi = {
   update: (id: number, input: ProxyHostInput) => api.put(`/hosts/${id}`, input, proxyHostSchema),
   remove: (id: number) => api.delete(`/hosts/${id}`),
   check: (id: number) => api.post(`/hosts/${id}/check`, undefined, originHealthSchema),
+  upstreams: (id: number) => api.get(`/hosts/${id}/upstreams`, upstreamStatusListSchema),
 };
 
 export const syncApi = {

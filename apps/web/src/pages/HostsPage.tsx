@@ -15,6 +15,7 @@ import {
   useTunnels,
   useZones,
 } from '../api/queries';
+import { BackendStatus, hasBackendStatus } from '../components/BackendStatus';
 import { DriftAlert } from '../components/DriftAlert';
 import { TwoFactorHint } from '../components/TwoFactorHint';
 import { EmptyState } from '../components/EmptyState';
@@ -319,12 +320,16 @@ function HostTable({
                   <HostnameLink host={host} />
                 </td>
                 <td className="max-w-64 px-4 py-3">
-                  <code
-                    className="block truncate font-mono text-xs text-fg-muted"
-                    title={host.service}
-                  >
-                    {host.service}
-                  </code>
+                  {hasBackendStatus(host) ? (
+                    <BackendStatus host={host} />
+                  ) : (
+                    <code
+                      className="block truncate font-mono text-xs text-fg-muted"
+                      title={host.service}
+                    >
+                      {host.service}
+                    </code>
+                  )}
                 </td>
                 <td className="px-4 py-3">
                   <SyncBadge sync={host.sync} />
@@ -362,7 +367,11 @@ function HostTable({
               </div>
               <EnabledSwitch host={host} />
             </div>
-            <code className="block truncate font-mono text-xs text-fg-muted">{host.service}</code>
+            {hasBackendStatus(host) ? (
+              <BackendStatus host={host} />
+            ) : (
+              <code className="block truncate font-mono text-xs text-fg-muted">{host.service}</code>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-3">
                 <SyncBadge sync={host.sync} />

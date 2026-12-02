@@ -51,6 +51,7 @@ export const queryKeys = {
   tunnelInfo: (id: number) => ['tunnels', id] as const,
   availableTunnels: ['tunnels', 'available'] as const,
   hosts: ['hosts'] as const,
+  hostUpstreams: (id: number) => ['hosts', id, 'upstreams'] as const,
   sync: ['sync'] as const,
   logs: ['logs'] as const,
   health: ['health'] as const,
@@ -69,7 +70,7 @@ export const queryKeys = {
 };
 
 /** Polling intervals (ms). */
-export const POLL = { hosts: 15_000, tunnel: 10_000 } as const;
+export const POLL = { hosts: 15_000, tunnel: 10_000, upstreams: 3_000 } as const;
 
 /* ---------------------------- setup & auth ---------------------------- */
 
@@ -607,6 +608,16 @@ export function useDeleteHost() {
       );
       void qc.invalidateQueries({ queryKey: queryKeys.zones });
     },
+  });
+}
+
+/** Live state of a host's backends (polled while shown). */
+export function useHostUpstreams(id: number, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.hostUpstreams(id),
+    queryFn: () => hostsApi.upstreams(id),
+    enabled,
+    refetchInterval: POLL.upstreams,
   });
 }
 
