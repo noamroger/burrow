@@ -22,6 +22,7 @@ export function makeHost(overrides: Partial<ProxyHost> = {}): ProxyHost {
       policy: 'round_robin',
       healthCheck: { enabled: false, path: '/', interval: '5s', timeout: '2s', expectStatus: null },
     },
+    proxy: { mode: 'caddy', reason: null },
     path: '',
     enabled: true,
     options: { noTLSVerify: false, httpHostHeader: '', originServerName: '', extra: {} },

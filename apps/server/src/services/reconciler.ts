@@ -151,8 +151,16 @@ interface AccessStep {
  * A host as the planner sees it. A host in maintenance mode is routed to
  * Burrow's maintenance server instead of its service; its origin options do
  * not apply there (the Host header must stay the public hostname).
+ *
+ * A host routed through Caddy (`caddyOrigin` set) points at Caddy's socket.
+ * Its origin options (TLS, Host header, server name) move to Caddy's
+ * configuration: cloudflared must keep the public Host, which Caddy routes on.
  */
-export function toPlanHost(row: ProxyHostRow, maintenanceOrigin?: string): PlanHost {
+export function toPlanHost(
+  row: ProxyHostRow,
+  maintenanceOrigin?: string,
+  caddyOrigin?: string | null,
+): PlanHost {
   if (row.maintenanceEnabled && maintenanceOrigin) {
     return {
       id: row.id,
@@ -160,6 +168,20 @@ export function toPlanHost(row: ProxyHostRow, maintenanceOrigin?: string): PlanH
       hostname: row.hostname,
       path: row.path,
       service: maintenanceOrigin,
+      noTlsVerify: false,
+      httpHostHeader: '',
+      originServerName: '',
+      originRequestExtra: {},
+      enabled: row.enabled,
+    };
+  }
+  if (caddyOrigin) {
+    return {
+      id: row.id,
+      zoneId: row.zoneId,
+      hostname: row.hostname,
+      path: row.path,
+      service: caddyOrigin,
       noTlsVerify: false,
       httpHostHeader: '',
       originServerName: '',
@@ -220,6 +242,16 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
     return proxyDecision(row, this.routing());
   }
 
+  /** The planner's view of a host, through Caddy when it can. */
+  private planHost(row: ProxyHostRow): PlanHost {
+    const viaCaddy = this.opts.caddy && this.proxyDecision(row).mode === 'caddy';
+    return toPlanHost(
+      row,
+      this.opts.maintenanceOrigin,
+      viaCaddy ? this.opts.caddy!.originService : null,
+    );
+  }
+
   /**
    * Send Caddy the configuration for these hosts (default: every host in the
    * database). Throws `PROXY_CONFIG_REJECTED` when Caddy refuses it; Caddy
@@ -273,7 +305,7 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
           const ingress = configuration.config?.ingress ?? [];
           const own = rows.filter((r) => tunnelOf(r) === t.row.id);
           const p = plan(
-            own.map((r) => toPlanHost(r, this.opts.maintenanceOrigin)),
+            own.map((r) => this.planHost(r)),
             {
               tunnelId: t.tunnel.id,
               ingress,
@@ -380,7 +412,7 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
           contexts.push({
             ensured: t,
             configuration,
-            hosts: own.map((r) => toPlanHost(r, this.opts.maintenanceOrigin)),
+            hosts: own.map((r) => this.planHost(r)),
             actual: {
               tunnelId: t.tunnel.id,
               ingress: configuration.config?.ingress ?? [],

@@ -138,6 +138,8 @@ export class DriftService extends EventEmitter<{ detected: [DriftReport] }> {
         db.update(proxyHosts)
           .set({
             service: r.service,
+            // The route now goes to one service: that is the host's only backend.
+            upstreams: [{ url: r.service, weight: 1 }],
             noTlsVerify: noTLSVerify === true,
             httpHostHeader: typeof httpHostHeader === 'string' ? httpHostHeader : '',
             originServerName: typeof originServerName === 'string' ? originServerName : '',

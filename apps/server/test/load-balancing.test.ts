@@ -14,6 +14,7 @@ import {
   createTestApp,
   setupConfigured,
   startCaddy,
+  waitFor,
   type TestApp,
 } from './helpers.js';
 
@@ -248,6 +249,72 @@ describe.skipIf(!CADDY_BIN)('hosts with several backends', () => {
     });
     expect(slowTimeout.statusCode).toBe(400);
     expect(slowTimeout.body).toContain('shorter than the interval');
+  });
+
+  it('points the ingress of HTTP hosts at Caddy and keeps the others direct', async () => {
+    const s = await setupConfigured(t);
+    const api = apiFor(t, s);
+    const created = await api('POST', '/api/hosts', {
+      subdomain: 'pve',
+      zoneId: s.zoneId,
+      upstreams: [{ url: 'https://10.10.30.21:8006' }, { url: 'https://10.10.30.22:8006' }],
+      options: { noTLSVerify: true, httpHostHeader: 'pve.lan' },
+    });
+    expect(created.statusCode).toBe(201);
+    const ssh = await api('POST', '/api/hosts', {
+      subdomain: 'ssh',
+      zoneId: s.zoneId,
+      service: 'ssh://10.0.0.6:22',
+    });
+    expect(ssh.statusCode).toBe(201);
+
+    const live = t.mock.state.tunnels.find((x) => !x.deleted_at)!.config!.ingress!;
+    expect(live).toEqual([
+      // Origin options are Caddy's job now; cloudflared keeps the public Host.
+      { hostname: 'pve.example.com', service: t.ctx.caddy.originService },
+      { hostname: 'ssh.example.com', service: 'ssh://10.0.0.6:22' },
+      { service: 'http_status:404' },
+    ]);
+    const hosts = (await api('GET', '/api/hosts')).json().hosts as ProxyHost[];
+    expect(hosts.map((h) => h.proxy)).toEqual([
+      { mode: 'caddy', reason: null },
+      { mode: 'direct', reason: expect.stringContaining('Only http:// and https://') },
+    ]);
+    expect(t.ctx.caddy.originService).toMatch(/^unix:\/tmp\/bc-.+\/caddy\.sock$/);
+
+    // Cloudflare matches Burrow: no drift.
+    const report = (await api('POST', '/api/drift/check')).json();
+    expect(report.items).toEqual([]);
+  });
+
+  it('routes hosts of a tunnel whose connector runs elsewhere directly', async () => {
+    const s = await setupConfigured(t);
+    const api = apiFor(t, s);
+    const host = await api('POST', '/api/hosts', {
+      subdomain: 'app',
+      zoneId: s.zoneId,
+      service: 'http://10.0.0.5:8080',
+    });
+    const tunnelId = host.json<ProxyHost>().tunnelId!;
+    const rule = () =>
+      t.mock.state.tunnels
+        .find((x) => !x.deleted_at)!
+        .config!.ingress!.find((r) => r.hostname === 'app.example.com')!;
+    expect(rule().service).toBe(t.ctx.caddy.originService);
+
+    expect(
+      (await api('PATCH', `/api/tunnels/${tunnelId}`, { runConnector: false })).statusCode,
+    ).toBe(200);
+    await waitFor(() => rule().service === 'http://10.0.0.5:8080');
+
+    // Several backends are refused there, with the reason.
+    const multi = await api('PUT', `/api/hosts/${host.json<ProxyHost>().id}`, {
+      subdomain: 'app',
+      zoneId: s.zoneId,
+      upstreams: [{ url: 'http://10.0.0.5:8080' }, { url: 'http://10.0.0.6:8080' }],
+    });
+    expect(multi.statusCode).toBe(400);
+    expect(multi.json().error.message).toContain('runs outside Burrow');
   });
 
   it('saves nothing when Caddy refuses the configuration', async () => {

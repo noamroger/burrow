@@ -89,6 +89,7 @@ export class HostService {
       service: row.service,
       upstreams: hostUpstreams(row),
       loadBalancing: hostLoadBalancing(row),
+      proxy: this.opts.reconciler.proxyDecision(row),
       path: row.path,
       enabled: row.enabled,
       options: {

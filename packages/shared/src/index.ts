@@ -787,6 +787,8 @@ export const proxyHostSchema = z.object({
   /** Every backend (at least one: the service). */
   upstreams: z.array(upstreamSchema),
   loadBalancing: loadBalancingSchema,
+  /** How cloudflared reaches the host, and why when it cannot go through Caddy. */
+  proxy: z.object({ mode: proxyModeSchema, reason: z.string().nullable() }),
   path: z.string(),
   enabled: z.boolean(),
   options: z.object({
