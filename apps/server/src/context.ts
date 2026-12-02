@@ -157,6 +157,7 @@ export function createContext(
     tunnels,
     logger: logger.child({ component: 'reconciler' }),
     maintenanceOrigin: config.maintenanceOrigin,
+    caddy,
   });
   const health = new HealthService(overrides.healthTimeoutMs ?? 5_000);
   const hosts = new HostService({ db, reconciler, cloudflare, health, audit, tunnels, logger });
@@ -317,7 +318,10 @@ export class Lifecycle {
     if (await ctx.caddy.init()) {
       // (The status field is named after cloudflared, the first supervised program.)
       ctx.logger.info({ version: ctx.caddy.supervisor.status().cloudflaredVersion }, 'Caddy found');
-      await ctx.caddy.start([]);
+      await ctx.reconciler.applyProxy().catch((err: unknown) => {
+        ctx.logger.error({ err: errorMessage(err) }, 'Caddy configuration failed');
+      });
+      await ctx.caddy.start();
     }
     const version = await ctx.supervisors.detectVersion();
     if (version) ctx.logger.info({ version }, 'cloudflared found');

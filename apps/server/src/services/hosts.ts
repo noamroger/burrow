@@ -29,6 +29,7 @@ import { keyOfRule } from './ingress.js';
 import { isOwnedRecord, tunnelTarget } from './plan.js';
 import type { Reconciler, SyncScopeItem } from './reconciler.js';
 import type { TunnelService } from './tunnel.js';
+import { needsCaddy } from './proxy-routing.js';
 import { hostLoadBalancing, hostUpstreams, resolveBackends } from './upstreams.js';
 
 /** Who owns a host: the user (`manual`) or a container's labels (`docker`). */
@@ -271,6 +272,24 @@ export class HostService {
     }
   }
 
+  /**
+   * Check a host's backends against how it can be routed, then have Caddy
+   * load the configuration with the change, before anything is saved. Throws
+   * a validation error when the host needs Caddy but cannot use it, and
+   * `PROXY_CONFIG_REJECTED` when Caddy refuses the configuration.
+   */
+  private async prepareProxy(candidate: ProxyHostRow): Promise<void> {
+    const decision = this.opts.reconciler.proxyDecision(candidate);
+    if (decision.mode === 'direct' && needsCaddy(candidate)) {
+      throw errors.validation(
+        `${decision.reason ?? 'This host is published directly.'} Use a single backend without health check.`,
+        { field: 'upstreams' },
+      );
+    }
+    const others = this.rows().filter((r) => r.id !== candidate.id);
+    await this.opts.reconciler.applyProxy([...others, candidate]);
+  }
+
   /** Create a host and publish it. */
   async create(
     input: ProxyHostParsedInput,
@@ -278,10 +297,17 @@ export class HostService {
     origin: HostOrigin = { source: 'manual', ref: null },
   ): Promise<ProxyHost> {
     const { hostname, path } = this.resolve(input);
+    const values = this.values(input, hostname, path, this.resolveTunnel(input));
+    await this.prepareProxy({
+      id: 0,
+      originRequestExtra: {},
+      maintenanceEnabled: false,
+      ...values,
+    } as ProxyHostRow);
     const row = this.opts.db
       .insert(proxyHosts)
       .values({
-        ...this.values(input, hostname, path, this.resolveTunnel(input)),
+        ...values,
         source: origin.source,
         sourceRef: origin.ref,
         syncStatus: 'pending',
@@ -319,10 +345,18 @@ export class HostService {
     const before = this.getRow(id);
     this.assertEditable(before, managed);
     const { hostname, path } = this.resolve(input, id);
+    const values = this.values(
+      input,
+      hostname,
+      path,
+      this.resolveTunnel(input, before.tunnelId),
+      before,
+    );
+    await this.prepareProxy({ ...before, ...values });
     this.opts.db
       .update(proxyHosts)
       .set({
-        ...this.values(input, hostname, path, this.resolveTunnel(input, before.tunnelId), before),
+        ...values,
         ...(managed ? { sourceRef: managed.ref } : {}),
         syncStatus: 'pending',
         updatedAt: nowIso(),

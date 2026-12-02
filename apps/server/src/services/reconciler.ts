@@ -17,9 +17,16 @@ import {
   type AccessActual,
   type AccessHost,
 } from './access-plan.js';
+import type { CaddyService } from './caddy.js';
 import { PERMISSION_NAMES, type CloudflareService } from './cloudflare.js';
 import { keyOfRule } from './ingress.js';
 import { plan, type ActualState, type Plan, type PlanHost, type ZonedDnsRecord } from './plan.js';
+import {
+  caddyHosts,
+  proxyDecision,
+  type ProxyDecision,
+  type RoutingContext,
+} from './proxy-routing.js';
 import type { EnsuredTunnel, TunnelService } from './tunnel.js';
 
 /** A hostname to look at in a targeted sync. */
@@ -49,6 +56,8 @@ export interface ReconcilerOptions {
   logger: Logger;
   /** Where hosts in maintenance mode are routed (Burrow's maintenance server). */
   maintenanceOrigin?: string;
+  /** Local load balancer (absent in some tests: every host is then routed directly). */
+  caddy?: CaddyService;
 }
 
 const EMPTY_RESULT: SyncResult = { startedAt: null, finishedAt: null, ok: true, actions: [] };
@@ -194,6 +203,34 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
     return this.lastResult;
   }
 
+  /** What deciding between Caddy and a direct route needs to know. */
+  routing(): RoutingContext {
+    const caddyAvailable = this.opts.caddy?.isAvailable() ?? false;
+    return {
+      caddyAvailable,
+      tunnelOf: (row) =>
+        row.tunnelId !== null
+          ? this.opts.tunnels.find(row.tunnelId)
+          : (this.opts.tunnels.getDefault() ?? undefined),
+    };
+  }
+
+  /** How cloudflared reaches this host: through Caddy, or directly. */
+  proxyDecision(row: ProxyHostRow): ProxyDecision {
+    return proxyDecision(row, this.routing());
+  }
+
+  /**
+   * Send Caddy the configuration for these hosts (default: every host in the
+   * database). Throws `PROXY_CONFIG_REJECTED` when Caddy refuses it; Caddy
+   * then keeps its previous configuration.
+   */
+  async applyProxy(rows?: ProxyHostRow[]): Promise<void> {
+    const { caddy, db } = this.opts;
+    if (!caddy?.isAvailable()) return;
+    await caddy.apply(caddyHosts(rows ?? db.select().from(proxyHosts).all(), this.routing()));
+  }
+
   /**
    * Reconcile. Without `scope`, every host and every relevant zone is checked
    * (full run, including orphan cleanup). With `scope`, DNS is only checked
@@ -296,6 +333,19 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
     };
     const inScope = (row: ProxyHostRow) =>
       !scope || scope.some((s) => s.hostname.toLowerCase() === row.hostname.toLowerCase());
+
+    // Caddy first: the ingress may send hosts to it.
+    try {
+      await this.applyProxy(rows);
+    } catch (err) {
+      logger.error({ err: errorMessage(err) }, 'Caddy refused the configuration');
+      actions.push({
+        kind: 'ingress.update',
+        target: 'Load balancer (Caddy)',
+        ok: false,
+        error: errorMessage(err),
+      });
+    }
 
     try {
       const { client, accountId } = this.opts.cloudflare.getContext();

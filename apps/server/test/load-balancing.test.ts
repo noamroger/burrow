@@ -8,7 +8,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { findMigrationsFolder } from '../src/db/client.js';
 import { resolveBackends } from '../src/services/upstreams.js';
-import { apiFor, createTestApp, setupConfigured, type TestApp } from './helpers.js';
+import {
+  apiFor,
+  CADDY_BIN,
+  createTestApp,
+  setupConfigured,
+  startCaddy,
+  type TestApp,
+} from './helpers.js';
 
 let t: TestApp;
 beforeEach(async () => {
@@ -116,7 +123,45 @@ describe('resolveBackends', () => {
   });
 });
 
-describe('hosts with several backends', () => {
+describe('hosts with several backends, without Caddy', () => {
+  it('refuses several backends and health checks, with the reason', async () => {
+    const s = await setupConfigured(t);
+    const api = apiFor(t, s);
+    const res = await api('POST', '/api/hosts', {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      upstreams: [{ url: 'http://a:80' }, { url: 'http://b:80' }],
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: expect.stringContaining('Caddy is not available'),
+    });
+    const check = await api('POST', '/api/hosts', {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      service: 'http://a:80',
+      loadBalancing: { healthCheck: { enabled: true } },
+    });
+    expect(check.statusCode).toBe(400);
+    // A single backend without health check is the classic host.
+    const plain = await api('POST', '/api/hosts', {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      service: 'http://a:80',
+      loadBalancing: { policy: 'first' },
+    });
+    expect(plain.statusCode).toBe(201);
+  });
+});
+
+describe.skipIf(!CADDY_BIN)('hosts with several backends', () => {
+  beforeEach(async () => {
+    await t.close();
+    t = await createTestApp({ caddy: true });
+    await startCaddy(t);
+  });
+
   it('creates, reads and updates a load-balanced host', async () => {
     const s = await setupConfigured(t);
     const api = apiFor(t, s);
@@ -203,6 +248,43 @@ describe('hosts with several backends', () => {
     });
     expect(slowTimeout.statusCode).toBe(400);
     expect(slowTimeout.body).toContain('shorter than the interval');
+  });
+
+  it('saves nothing when Caddy refuses the configuration', async () => {
+    const s = await setupConfigured(t);
+    const api = apiFor(t, s);
+    // Go regexps (Caddy, cloudflared) have no lookahead.
+    const bad = await api('POST', '/api/hosts', {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      path: '^/(?!admin)',
+      upstreams: [{ url: 'http://a:80' }, { url: 'http://b:80' }],
+    });
+    expect(bad.statusCode).toBe(422);
+    expect(bad.json().error).toMatchObject({
+      code: 'PROXY_CONFIG_REJECTED',
+      message: expect.stringContaining('Caddy refused the configuration'),
+    });
+    expect((await api('GET', '/api/hosts')).json().hosts).toEqual([]);
+
+    const ok = await api('POST', '/api/hosts', {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      upstreams: [{ url: 'http://a:80' }, { url: 'http://b:80' }],
+    });
+    expect(ok.statusCode).toBe(201);
+    const id = ok.json<ProxyHost>().id;
+    const badUpdate = await api('PUT', `/api/hosts/${id}`, {
+      subdomain: 'web',
+      zoneId: s.zoneId,
+      path: '^/(?!admin)',
+      upstreams: [{ url: 'http://c:80' }, { url: 'http://d:80' }],
+    });
+    expect(badUpdate.statusCode).toBe(422);
+    expect((await api('GET', `/api/hosts/${id}`)).json<ProxyHost>()).toMatchObject({
+      path: '',
+      service: 'http://a:80',
+    });
   });
 
   it('exports the backends and imports them back', async () => {

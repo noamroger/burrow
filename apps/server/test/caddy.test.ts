@@ -102,7 +102,7 @@ describe.skipIf(!CADDY_BIN)('Caddy process', () => {
   it('starts on private sockets, applies a config and refuses an invalid one', async () => {
     const { caddy, logs, dir } = make();
     expect(await caddy.init()).toBe(true);
-    await caddy.start([]);
+    await caddy.start();
     await waitFor(() => caddy.supervisor.status().state === 'running', 10_000);
 
     // Private directory and sockets: nobody else in the container can use them.

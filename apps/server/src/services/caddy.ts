@@ -166,10 +166,9 @@ export class CaddyService {
     return this.available;
   }
 
-  /** Start Caddy with the hosts' configuration. */
-  async start(hosts: CaddyHost[]): Promise<void> {
+  /** Start Caddy with the last configuration applied (see {@link apply}). */
+  async start(): Promise<void> {
     if (!this.available) return;
-    await this.apply(hosts);
     await this.supervisor.start();
   }
 
