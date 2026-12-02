@@ -37,6 +37,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # The load balancing integration tests run a real Caddy (the version and
+      # checksum pinned in the Dockerfile). Without it they are skipped.
+      - name: Download Caddy
+        run: |
+          version=$(sed -n 's/^ARG CADDY_VERSION=//p' Dockerfile)
+          sum=$(sed -n 's/^ARG CADDY_SHA512_AMD64=//p' Dockerfile)
+          curl -fsSL -o "$RUNNER_TEMP/caddy.tar.gz" \
+            "https://github.com/caddyserver/caddy/releases/download/v${version}/caddy_${version}_linux_amd64.tar.gz"
+          echo "${sum}  $RUNNER_TEMP/caddy.tar.gz" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/caddy"
+          tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP/caddy" caddy
+          echo "CADDY_PATH=$RUNNER_TEMP/caddy/caddy" >> "$GITHUB_ENV"
+
       - name: Lint
         run: pnpm lint
 
