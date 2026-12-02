@@ -414,7 +414,11 @@ export function lbDurationMs(value: string): number {
 
 /** Canonical form of a backend URL, to compare them: lower case, no trailing slash. */
 export function normalizeUpstreamUrl(url: string): string {
-  return url.trim().toLowerCase().replace(/\/+$/, '');
+  const out = url.trim().toLowerCase();
+  // A scan rather than /\/+$/, which backtracks badly on long runs of slashes.
+  let end = out.length;
+  while (end > 0 && out[end - 1] === '/') end--;
+  return out.slice(0, end);
 }
 
 /** Active health check of every backend, done by Caddy. Unhealthy backends get no traffic. */
