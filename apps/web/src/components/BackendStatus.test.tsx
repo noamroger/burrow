@@ -18,7 +18,7 @@ const host = makeHost({
 describe('BackendStatus', () => {
   it('shows a live dot per backend and the requests in flight', async () => {
     const fetchMock = vi.fn(
-      async () =>
+      async (_input: RequestInfo | URL) =>
         new Response(
           JSON.stringify({
             mode: 'caddy',
