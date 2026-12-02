@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -57,6 +58,13 @@ const configSchema = z.object({
     .or(z.literal('').transform(() => undefined)),
   /** Address cloudflared exposes its metrics and `/ready` endpoint on. */
   CLOUDFLARED_METRICS: z.string().min(1).default('127.0.0.1:20241'),
+  /**
+   * Caddy binary (local load balancer for hosts with several backends). Empty:
+   * no Caddy, every host is routed straight from cloudflared (no load balancing).
+   */
+  CADDY_PATH: z.string().default(''),
+  /** Private directory for Caddy's sockets and files. Default: `<tmp>/burrow-caddy`. */
+  CADDY_RUNTIME_DIR: z.string().optional(),
   NODE_ENV: z.string().default('production'),
 });
 
@@ -71,6 +79,8 @@ export interface Config {
   secret: string | undefined;
   cloudflaredPath: string;
   cloudflaredMetrics: string;
+  caddyPath: string;
+  caddyRuntimeDir: string;
   logLevel: z.infer<typeof configSchema>['LOG_LEVEL'];
   secureCookies: 'auto' | 'true' | 'false';
   trustProxy: boolean | number | string;
@@ -106,6 +116,8 @@ export function loadConfig(env: NodeJS.ProcessEnv | ConfigInput = process.env): 
     secret: c.BURROW_SECRET,
     cloudflaredPath: c.CLOUDFLARED_PATH,
     cloudflaredMetrics: c.CLOUDFLARED_METRICS,
+    caddyPath: c.CADDY_PATH.trim(),
+    caddyRuntimeDir: resolve(c.CADDY_RUNTIME_DIR || join(tmpdir(), 'burrow-caddy')),
     logLevel: c.LOG_LEVEL,
     secureCookies: c.BURROW_SECURE_COOKIES,
     trustProxy: c.TRUST_PROXY,

@@ -17,6 +17,12 @@ export function makeHost(overrides: Partial<ProxyHost> = {}): ProxyHost {
     tunnelName: 'burrow-abc123',
     hostname: 'nas.example.com',
     service: 'http://192.168.1.20:5000',
+    upstreams: [{ url: 'http://192.168.1.20:5000', weight: 1 }],
+    loadBalancing: {
+      policy: 'round_robin',
+      healthCheck: { enabled: false, path: '/', interval: '5s', timeout: '2s', expectStatus: null },
+    },
+    proxy: { mode: 'caddy', reason: null },
     path: '',
     enabled: true,
     options: { noTLSVerify: false, httpHostHeader: '', originServerName: '', extra: {} },

@@ -12,11 +12,15 @@ const LEVELS: Record<string, LogLevel> = {
 const LINE_RE =
   /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\s+([A-Z]{3})\s+(.*)$/;
 
-/** A cloudflared log line split into its parts. */
+/** A log line (cloudflared, Caddy) split into its parts. */
 export interface ParsedLogLine {
   time: string;
   level: LogLevel;
   message: string;
+  /** Kept out of the log viewer (too frequent), but still seen by the program's `onLine`. */
+  hidden?: boolean;
+  /** Structured fields of JSON log lines (Caddy). */
+  fields?: Record<string, unknown>;
 }
 
 /**

@@ -176,6 +176,8 @@ export async function tunnelRoutes(app: FastifyInstance, ctx: AppContext): Promi
           expect: { runConnector: row.runConnector, defaultTunnelId: defaultAfter },
         },
       });
+      // Where the connector runs decides whether its hosts can go through Caddy.
+      if (ctx.caddy.isAvailable()) void ctx.lifecycle.reconcile('tunnel updated');
     }
     return summary(row, await ctx.tunnels.statuses());
   });

@@ -19,7 +19,7 @@ Security issues go through [SECURITY.md](SECURITY.md), never public issues.
 ## Project layout
 
 ```
-apps/server/      Fastify API, services, cloudflared supervisor, Drizzle schema & migrations
+apps/server/      Fastify API, services, cloudflared/Caddy supervisor, Drizzle schema & migrations
 apps/web/         React + Vite + Tailwind SPA
 packages/shared/  zod schemas and types shared by server and web (the API contract)
 docker/           container entrypoint, healthcheck, helper scripts
@@ -85,6 +85,23 @@ The mock listens on `http://127.0.0.1:8787` (change it with `MOCK_CF_PORT` /
 In the setup wizard, paste any token of 20+ characters; tokens containing
 `invalid` are rejected, which is handy to test error paths. `CLOUDFLARED_PATH` is resolved relative to `apps/server`, where the
 `dev` script runs. `.data/` is git-ignored; delete it to start from scratch.
+
+### Load balancing and Caddy
+
+Without a Caddy binary, Burrow publishes every host directly (no several
+backends, no health checks), and the tests that need a real Caddy are
+skipped. To work on load balancing, download the
+[official release](https://github.com/caddyserver/caddy/releases) matching
+`CADDY_VERSION` in the Dockerfile, then:
+
+```sh
+CADDY_PATH=/path/to/caddy pnpm dev:mock
+CADDY_PATH=/path/to/caddy pnpm --filter @burrow/server test   # includes test/caddy-integration.test.ts
+```
+
+The integration test starts a real Caddy and fake backends, and checks the
+policies, failover, health checks (a stopped backend must turn red within
+15 s) and websockets. CI downloads the pinned version for it.
 
 ### Run against a real Cloudflare account
 
@@ -203,7 +220,26 @@ cross-checks them with the checksums published in the GitHub release notes
 when the GitHub API is reachable, and rewrites the `ARG` lines. Read the
 cloudflared release notes for breaking changes before merging.
 
-`tini` is pinned the same way (`TINI_VERSION`, `TINI_SHA256_*`); take the new
+### Bumping Caddy
+
+Caddy is pinned the same way (`CADDY_VERSION`, `CADDY_SHA512_*`), using the
+official release archives (no plugins, no `xcaddy` build). After a Renovate
+bump, or to bump by hand:
+
+```sh
+docker/update-caddy.sh            # uses the version in the Dockerfile
+# or: docker/update-caddy.sh 2.12.0
+git commit -am "chore(deps): update Caddy checksums"
+```
+
+The script checks both archives against the `caddy_<version>_checksums.txt`
+file of the release. Burrow drives Caddy through its JSON admin API, so read
+the release notes for changes to `reverse_proxy` or the admin endpoints
+(`/load`, `/reverse_proxy/upstreams`, `/metrics`) before merging.
+
+### Bumping tini
+
+`tini` is pinned like cloudflared (`TINI_VERSION`, `TINI_SHA256_*`); take the new
 checksums from the `tini-static-<arch>.sha256sum` assets of the release.
 
 ## Releases

@@ -50,6 +50,17 @@ describe('HostForm', () => {
       subdomain: 'app',
       zoneId: ZONE_ID,
       service: 'http://my-container:3000',
+      upstreams: [{ url: 'http://my-container:3000', weight: 1 }],
+      loadBalancing: {
+        policy: 'round_robin',
+        healthCheck: {
+          enabled: false,
+          path: '/',
+          interval: '5s',
+          timeout: '2s',
+          expectStatus: null,
+        },
+      },
       path: '',
       enabled: true,
       options: { noTLSVerify: false, httpHostHeader: '', originServerName: '' },
@@ -63,6 +74,74 @@ describe('HostForm', () => {
       template: null,
       home: { visible: true, title: '', description: '', icon: '', group: '' },
     });
+  });
+
+  it('adds backends with weights, a policy and a health check', async () => {
+    const { user, onSubmit } = setup();
+    await user.type(screen.getByLabelText('Subdomain'), 'web');
+    await user.type(screen.getByLabelText('Service URL'), 'http://10.10.30.11:80');
+    await user.click(screen.getByText('Backends & load balancing'));
+    await user.click(screen.getByRole('button', { name: 'Add a backend' }));
+    await user.type(screen.getByLabelText('Backend 2'), 'http://10.10.30.12:80');
+    await user.click(screen.getByRole('button', { name: 'Add a backend' }));
+    await user.type(screen.getByLabelText('Backend 3'), 'http://10.10.30.13:80');
+    const weights = screen.getAllByLabelText('Weight');
+    expect(weights).toHaveLength(3);
+    await user.clear(weights[0]!);
+    await user.type(weights[0]!, '3');
+
+    // A weight that is not a number is refused before saving.
+    await user.clear(weights[2]!);
+    await user.type(weights[2]!, 'x');
+    await user.click(screen.getByRole('button', { name: 'Create host' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Use a whole number from 1 to 100.');
+    await user.clear(weights[2]!);
+
+    await user.click(screen.getByRole('button', { name: 'Remove backend 3' }));
+    await user.selectOptions(screen.getByLabelText('Policy'), 'first');
+    expect(screen.queryByLabelText('Weight')).toBeNull(); // weights only matter for round robin
+    await user.click(screen.getByLabelText('Health check'));
+    await user.clear(screen.getByLabelText('Path to check'));
+    await user.type(screen.getByLabelText('Path to check'), '/healthz');
+    await user.type(screen.getByLabelText(/Expected status/), '200');
+    await user.click(screen.getByRole('button', { name: 'Create host' }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        service: 'http://10.10.30.11:80',
+        upstreams: [
+          { url: 'http://10.10.30.11:80', weight: 3 },
+          { url: 'http://10.10.30.12:80', weight: 1 },
+        ],
+        loadBalancing: {
+          policy: 'first',
+          healthCheck: {
+            enabled: true,
+            path: '/healthz',
+            interval: '5s',
+            timeout: '2s',
+            expectStatus: 200,
+          },
+        },
+      }),
+    );
+  });
+
+  it('keeps the backends of an existing host and says when it is published directly', () => {
+    setup({
+      host: makeHost({
+        upstreams: [
+          { url: 'http://192.168.1.20:5000', weight: 1 },
+          { url: 'http://192.168.1.21:5000', weight: 2 },
+        ],
+        proxy: { mode: 'direct', reason: 'The connector runs elsewhere.' },
+      }),
+    });
+    expect(screen.getByLabelText('Backend 2')).toHaveValue('http://192.168.1.21:5000');
+    expect(
+      screen.getByText(/This host is published directly: The connector runs elsewhere./),
+    ).toBeInTheDocument();
   });
 
   it('sets up an SSH host with a browser terminal and shows the client command', async () => {

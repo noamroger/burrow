@@ -57,6 +57,8 @@ export const ERROR_CODES = [
   'CLOUDFLARE_API_ERROR',
   'DNS_CONFLICT',
   'ACCESS_CONFLICT',
+  /** Caddy (local load balancer) refused the configuration; nothing was saved. */
+  'PROXY_CONFIG_REJECTED',
   'INTERNAL_ERROR',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -360,6 +362,137 @@ export const serviceUrlSchema = z
 /** Path regex as understood by cloudflared, e.g. `^/api`. Empty = all paths. */
 export const ingressPathSchema = z.string().trim().max(512);
 
+/* ---- Load balancing (several backends per route, through Caddy) ---- */
+
+/**
+ * How requests are spread over the backends of a route:
+ * - `round_robin`: in turn (weighted when backends have different weights);
+ * - `first`: always the first healthy backend, in list order (pure failover);
+ * - `least_conn`: the backend with the fewest requests in flight;
+ * - `ip_hash`: the same visitor IP always lands on the same backend;
+ * - `cookie`: sticky sessions, the backend is remembered in a cookie.
+ */
+export const LB_POLICIES = ['round_robin', 'first', 'least_conn', 'ip_hash', 'cookie'] as const;
+export const lbPolicySchema = z.enum(LB_POLICIES);
+export type LbPolicy = z.infer<typeof lbPolicySchema>;
+
+/** Most backends one route can have. */
+export const MAX_UPSTREAMS = 16;
+
+/** Backend of a load-balanced route: an http(s) origin without a path. */
+export const upstreamUrlSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^https?:\/\/(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9._-]*[a-z0-9])?)(:\d{1,5})?\/?$/i,
+    'Use an address like http://10.10.30.11:80 (no path)',
+  );
+
+export const upstreamInputSchema = z.object({
+  url: upstreamUrlSchema,
+  /** Share of the traffic with `round_robin` (1-100, default 1). Ignored by other policies. */
+  weight: z.number().int().min(1).max(100).optional().default(1),
+});
+export type UpstreamInput = z.input<typeof upstreamInputSchema>;
+
+export const upstreamSchema = z.object({ url: z.string(), weight: z.number().int() });
+export type Upstream = z.infer<typeof upstreamSchema>;
+
+/** Caddy duration such as `500ms`, `5s` or `1m`. */
+const lbDurationSchema = z
+  .string()
+  .trim()
+  .regex(/^[1-9]\d{0,4}(ms|s|m)$/, 'Use a duration like 5s, 500ms or 1m');
+
+/** Parse a duration accepted by {@link lbDurationSchema} into milliseconds. */
+export function lbDurationMs(value: string): number {
+  const m = /^(\d+)(ms|s|m)$/.exec(value.trim());
+  if (!m) return NaN;
+  const n = Number(m[1]);
+  return m[2] === 'ms' ? n : m[2] === 's' ? n * 1000 : n * 60_000;
+}
+
+/** Canonical form of a backend URL, to compare them: lower case, no trailing slash. */
+export function normalizeUpstreamUrl(url: string): string {
+  const out = url.trim().toLowerCase();
+  // A scan rather than /\/+$/, which backtracks badly on long runs of slashes.
+  let end = out.length;
+  while (end > 0 && out[end - 1] === '/') end--;
+  return out.slice(0, end);
+}
+
+/** Active health check of every backend, done by Caddy. Unhealthy backends get no traffic. */
+export const healthCheckInputSchema = z
+  .object({
+    enabled: z.boolean().optional().default(false),
+    /** Path (and query) requested on each backend. */
+    path: z
+      .string()
+      .trim()
+      .regex(/^\/\S*$/, 'Start the path with /')
+      .max(512)
+      .optional()
+      .default('/'),
+    interval: lbDurationSchema.optional().default('5s'),
+    timeout: lbDurationSchema.optional().default('2s'),
+    /** Status code a healthy backend returns. `null`: any 2xx. */
+    expectStatus: z.number().int().min(100).max(599).nullable().optional().default(null),
+  })
+  .superRefine((hc, ctx) => {
+    const interval = lbDurationMs(hc.interval);
+    const timeout = lbDurationMs(hc.timeout);
+    if (interval < 1000 || interval > 3_600_000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['interval'],
+        message: 'Use an interval between 1s and 60m',
+      });
+    }
+    if (timeout >= interval) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['timeout'],
+        message: 'The timeout must be shorter than the interval',
+      });
+    }
+  });
+export type HealthCheckInput = z.input<typeof healthCheckInputSchema>;
+
+export const healthCheckSchema = z.object({
+  enabled: z.boolean(),
+  path: z.string(),
+  interval: z.string(),
+  timeout: z.string(),
+  expectStatus: z.number().int().nullable(),
+});
+export type HealthCheck = z.infer<typeof healthCheckSchema>;
+
+export const loadBalancingInputSchema = z.object({
+  policy: lbPolicySchema.optional().default('round_robin'),
+  healthCheck: healthCheckInputSchema.prefault({}),
+});
+export type LoadBalancingInput = z.input<typeof loadBalancingInputSchema>;
+
+export const loadBalancingSchema = z.object({
+  policy: lbPolicySchema,
+  healthCheck: healthCheckSchema,
+});
+export type LoadBalancing = z.infer<typeof loadBalancingSchema>;
+
+export const DEFAULT_LOAD_BALANCING: LoadBalancing = {
+  policy: 'round_robin',
+  healthCheck: { enabled: false, path: '/', interval: '5s', timeout: '2s', expectStatus: null },
+};
+
+/**
+ * How cloudflared reaches a host:
+ * - `caddy`: through Burrow's local Caddy, which spreads requests over the backends;
+ * - `direct`: straight to the service, as a plain cloudflared ingress rule.
+ */
+export const PROXY_MODES = ['caddy', 'direct'] as const;
+export const proxyModeSchema = z.enum(PROXY_MODES);
+export type ProxyMode = z.infer<typeof proxyModeSchema>;
+
 /* ---- Cloudflare Access (Zero Trust) ---- */
 
 /** Session lengths offered for Access-protected hosts (Cloudflare duration strings). */
@@ -486,7 +619,19 @@ export const proxyHostInputSchema = z
     /** Tunnel to publish through (Burrow id). Defaults to the default tunnel; kept on update when omitted. */
     tunnelId: z.number().int().positive().optional(),
     zoneId: z.string().regex(/^[a-f0-9]{32}$/),
-    service: serviceUrlSchema,
+    /**
+     * Origin URL. With several `upstreams`, the first backend (may be omitted,
+     * it is then taken from `upstreams`).
+     */
+    service: serviceUrlSchema.optional(),
+    /**
+     * Backends of the route, load balanced by Caddy. Omitted: one backend, the
+     * `service` (on update, the current backends are kept when the service is
+     * unchanged).
+     */
+    upstreams: z.array(upstreamInputSchema).max(MAX_UPSTREAMS).optional(),
+    /** Load balancing policy and health check. Omitted on update: unchanged. */
+    loadBalancing: loadBalancingInputSchema.optional(),
     path: ingressPathSchema.optional().default(''),
     enabled: z.boolean().optional().default(true),
     options: z
@@ -510,9 +655,57 @@ export const proxyHostInputSchema = z
     home: hostHomeSchema.optional(),
   })
   .superRefine((host, ctx) => {
+    const upstreams = host.upstreams ?? [];
+    if (!host.service && upstreams.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['service'],
+        message: 'Enter the service URL',
+      });
+      return;
+    }
+    if (upstreams.length > 0) {
+      const first = upstreams[0]!.url;
+      if (host.service && normalizeUpstreamUrl(host.service) !== normalizeUpstreamUrl(first)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['service'],
+          message: 'The service must be the first backend',
+        });
+      }
+      const schemes = new Set(upstreams.map((u) => serviceProtocol(u.url)));
+      if (schemes.size > 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['upstreams'],
+          message: 'Use the same protocol (all http or all https) for every backend',
+        });
+      }
+      const seen = new Set<string>();
+      upstreams.forEach((u, i) => {
+        const key = normalizeUpstreamUrl(u.url);
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['upstreams', i, 'url'],
+            message: 'This backend is already in the list',
+          });
+        }
+        seen.add(key);
+      });
+    }
+    const service = host.service ?? upstreams[0]!.url;
+    const isHttp = ['http', 'https'].includes(serviceProtocol(service));
+    if (!isHttp && host.loadBalancing?.healthCheck.enabled) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['loadBalancing', 'healthCheck', 'enabled'],
+        message: 'Health checks need an http:// or https:// service',
+      });
+    }
     const rendering = host.access.browserRendering;
     if (!rendering) return;
-    const protocol = serviceProtocol(host.service);
+    const protocol = serviceProtocol(service);
     const ok = rendering === 'ssh' ? ['ssh', 'tcp'].includes(protocol) : protocol === 'tcp';
     if (!ok) {
       ctx.addIssue({
@@ -557,6 +750,29 @@ export const originHealthSchema = z.object({
 });
 export type OriginHealth = z.infer<typeof originHealthSchema>;
 
+/** Live state of one backend, as Caddy sees it. */
+export const upstreamStatusSchema = z.object({
+  url: z.string(),
+  /** `host:port` Caddy dials. */
+  address: z.string(),
+  /** `up`: gets traffic; `down`: failed its health check; `unknown`: Caddy not reachable. */
+  state: healthStateSchema,
+  /** Requests in flight right now. */
+  activeRequests: z.number().int(),
+  /** Recent failed requests counted by the passive health check. */
+  fails: z.number().int(),
+});
+export type UpstreamStatus = z.infer<typeof upstreamStatusSchema>;
+
+/** GET /api/hosts/:id/upstreams -> 200 */
+export const upstreamStatusListSchema = z.object({
+  mode: proxyModeSchema,
+  /** False when Caddy does not answer (status then `unknown`). */
+  available: z.boolean(),
+  upstreams: z.array(upstreamStatusSchema),
+});
+export type UpstreamStatusList = z.infer<typeof upstreamStatusListSchema>;
+
 export const HOST_SOURCES = ['manual', 'docker'] as const;
 export const hostSourceSchema = z.enum(HOST_SOURCES);
 export type HostSource = z.infer<typeof hostSourceSchema>;
@@ -570,7 +786,13 @@ export const proxyHostSchema = z.object({
   tunnelName: z.string().nullable(),
   /** Fully qualified hostname, e.g. `app.example.com`. */
   hostname: z.string(),
+  /** Origin URL; with several backends, the first one. */
   service: z.string(),
+  /** Every backend (at least one: the service). */
+  upstreams: z.array(upstreamSchema),
+  loadBalancing: loadBalancingSchema,
+  /** How cloudflared reaches the host, and why when it cannot go through Caddy. */
+  proxy: z.object({ mode: proxyModeSchema, reason: z.string().nullable() }),
   path: z.string(),
   enabled: z.boolean(),
   options: z.object({
@@ -891,7 +1113,12 @@ export const configHostSchema = z.object({
   zone: z.string().trim().toLowerCase().min(1),
   /** Tunnel name. Missing or unknown: the default tunnel. */
   tunnel: z.string().optional(),
+  /** First backend. */
   service: serviceUrlSchema,
+  /** Every backend. Missing (files from older versions): one backend, the service. */
+  upstreams: z.array(upstreamInputSchema).min(1).max(MAX_UPSTREAMS).optional(),
+  /** Missing: defaults (round robin, no health check). */
+  loadBalancing: loadBalancingInputSchema.optional(),
   path: ingressPathSchema.optional().default(''),
   enabled: z.boolean().optional().default(true),
   options: z
@@ -990,7 +1217,7 @@ export const logLineSchema = z.object({
   seq: z.number().int(),
   time: z.string(),
   level: logLevelSchema,
-  source: z.enum(['cloudflared', 'burrow']),
+  source: z.enum(['cloudflared', 'caddy', 'burrow']),
   message: z.string(),
   /** Name of the tunnel a cloudflared line comes from (several tunnels can run at once). */
   tunnel: z.string().optional(),

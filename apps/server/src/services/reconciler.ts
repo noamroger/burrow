@@ -17,9 +17,16 @@ import {
   type AccessActual,
   type AccessHost,
 } from './access-plan.js';
+import type { CaddyService } from './caddy.js';
 import { PERMISSION_NAMES, type CloudflareService } from './cloudflare.js';
 import { keyOfRule } from './ingress.js';
 import { plan, type ActualState, type Plan, type PlanHost, type ZonedDnsRecord } from './plan.js';
+import {
+  caddyHosts,
+  proxyDecision,
+  type ProxyDecision,
+  type RoutingContext,
+} from './proxy-routing.js';
 import type { EnsuredTunnel, TunnelService } from './tunnel.js';
 
 /** A hostname to look at in a targeted sync. */
@@ -49,6 +56,8 @@ export interface ReconcilerOptions {
   logger: Logger;
   /** Where hosts in maintenance mode are routed (Burrow's maintenance server). */
   maintenanceOrigin?: string;
+  /** Local load balancer (absent in some tests: every host is then routed directly). */
+  caddy?: CaddyService;
 }
 
 const EMPTY_RESULT: SyncResult = { startedAt: null, finishedAt: null, ok: true, actions: [] };
@@ -142,8 +151,16 @@ interface AccessStep {
  * A host as the planner sees it. A host in maintenance mode is routed to
  * Burrow's maintenance server instead of its service; its origin options do
  * not apply there (the Host header must stay the public hostname).
+ *
+ * A host routed through Caddy (`caddyOrigin` set) points at Caddy's socket.
+ * Its origin options (TLS, Host header, server name) move to Caddy's
+ * configuration: cloudflared must keep the public Host, which Caddy routes on.
  */
-export function toPlanHost(row: ProxyHostRow, maintenanceOrigin?: string): PlanHost {
+export function toPlanHost(
+  row: ProxyHostRow,
+  maintenanceOrigin?: string,
+  caddyOrigin?: string | null,
+): PlanHost {
   if (row.maintenanceEnabled && maintenanceOrigin) {
     return {
       id: row.id,
@@ -151,6 +168,20 @@ export function toPlanHost(row: ProxyHostRow, maintenanceOrigin?: string): PlanH
       hostname: row.hostname,
       path: row.path,
       service: maintenanceOrigin,
+      noTlsVerify: false,
+      httpHostHeader: '',
+      originServerName: '',
+      originRequestExtra: {},
+      enabled: row.enabled,
+    };
+  }
+  if (caddyOrigin) {
+    return {
+      id: row.id,
+      zoneId: row.zoneId,
+      hostname: row.hostname,
+      path: row.path,
+      service: caddyOrigin,
       noTlsVerify: false,
       httpHostHeader: '',
       originServerName: '',
@@ -192,6 +223,44 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
   /** Result of the last full or scoped run. */
   last(): SyncResult {
     return this.lastResult;
+  }
+
+  /** What deciding between Caddy and a direct route needs to know. */
+  routing(): RoutingContext {
+    const caddyAvailable = this.opts.caddy?.isAvailable() ?? false;
+    return {
+      caddyAvailable,
+      tunnelOf: (row) =>
+        row.tunnelId !== null
+          ? this.opts.tunnels.find(row.tunnelId)
+          : (this.opts.tunnels.getDefault() ?? undefined),
+    };
+  }
+
+  /** How cloudflared reaches this host: through Caddy, or directly. */
+  proxyDecision(row: ProxyHostRow): ProxyDecision {
+    return proxyDecision(row, this.routing());
+  }
+
+  /** The planner's view of a host, through Caddy when it can. */
+  private planHost(row: ProxyHostRow): PlanHost {
+    const viaCaddy = this.opts.caddy && this.proxyDecision(row).mode === 'caddy';
+    return toPlanHost(
+      row,
+      this.opts.maintenanceOrigin,
+      viaCaddy ? this.opts.caddy!.originService : null,
+    );
+  }
+
+  /**
+   * Send Caddy the configuration for these hosts (default: every host in the
+   * database). Throws `PROXY_CONFIG_REJECTED` when Caddy refuses it; Caddy
+   * then keeps its previous configuration.
+   */
+  async applyProxy(rows?: ProxyHostRow[]): Promise<void> {
+    const { caddy, db } = this.opts;
+    if (!caddy?.isAvailable()) return;
+    await caddy.apply(caddyHosts(rows ?? db.select().from(proxyHosts).all(), this.routing()));
   }
 
   /**
@@ -236,7 +305,7 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
           const ingress = configuration.config?.ingress ?? [];
           const own = rows.filter((r) => tunnelOf(r) === t.row.id);
           const p = plan(
-            own.map((r) => toPlanHost(r, this.opts.maintenanceOrigin)),
+            own.map((r) => this.planHost(r)),
             {
               tunnelId: t.tunnel.id,
               ingress,
@@ -297,6 +366,19 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
     const inScope = (row: ProxyHostRow) =>
       !scope || scope.some((s) => s.hostname.toLowerCase() === row.hostname.toLowerCase());
 
+    // Caddy first: the ingress may send hosts to it.
+    try {
+      await this.applyProxy(rows);
+    } catch (err) {
+      logger.error({ err: errorMessage(err) }, 'Caddy refused the configuration');
+      actions.push({
+        kind: 'ingress.update',
+        target: 'Load balancer (Caddy)',
+        ok: false,
+        error: errorMessage(err),
+      });
+    }
+
     try {
       const { client, accountId } = this.opts.cloudflare.getContext();
       const { ok: ensured, failed } = await this.opts.tunnels.ensureAll();
@@ -330,7 +412,7 @@ export class Reconciler extends EventEmitter<{ synced: [SyncResult] }> {
           contexts.push({
             ensured: t,
             configuration,
-            hosts: own.map((r) => toPlanHost(r, this.opts.maintenanceOrigin)),
+            hosts: own.map((r) => this.planHost(r)),
             actual: {
               tunnelId: t.tunnel.id,
               ingress: configuration.config?.ingress ?? [],

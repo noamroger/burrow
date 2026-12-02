@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import type { FastifyInstance } from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,11 +35,15 @@ export async function createTestApp(
     dockerSelfHostname?: string;
     iconBaseUrl?: string;
     trustProxy?: string;
+    /** Run the real Caddy binary (see {@link CADDY_BIN}); start it with {@link startCaddy}. */
+    caddy?: boolean;
   } = {},
 ): Promise<TestApp> {
   const mock = new MockCloudflare();
   await mock.listen();
   const dataDir = mkdtempSync(join(tmpdir(), 'burrow-test-'));
+  // Unix socket paths are limited to ~100 bytes: keep Caddy's directory short.
+  const caddyDir = opts.caddy ? mkdtempSync('/tmp/bc-') : null;
   const config = loadConfig({
     DATA_DIR: dataDir,
     CLOUDFLARE_API_BASE: mock.url,
@@ -51,6 +56,7 @@ export async function createTestApp(
     MAINTENANCE_PORT: '0',
     MAINTENANCE_ORIGIN: 'http://127.0.0.1:8081',
     ...(opts.trustProxy !== undefined ? { TRUST_PROXY: opts.trustProxy } : {}),
+    ...(caddyDir ? { CADDY_PATH: CADDY_BIN ?? 'caddy', CADDY_RUNTIME_DIR: caddyDir } : {}),
   });
   const ctx = createContext(config, pino({ level: 'silent' }), {
     cloudflareRetryBaseMs: 1,
@@ -72,6 +78,7 @@ export async function createTestApp(
       ctx.sqlite.close();
       await mock.close();
       rmSync(dataDir, { recursive: true, force: true });
+      if (caddyDir) rmSync(caddyDir, { recursive: true, force: true });
     },
   };
 }
@@ -147,4 +154,27 @@ export function apiFor(t: TestApp, s: Session): ApiCall {
       headers: s.headers,
       ...(payload !== undefined ? { payload: payload as object } : {}),
     });
+}
+
+/**
+ * A real Caddy binary, when one is available (CI downloads it). Set CADDY_PATH
+ * to point at it; otherwise `caddy` on the PATH is used. Tests that need it
+ * are skipped without it.
+ */
+export const CADDY_BIN = (() => {
+  const candidate = process.env.CADDY_PATH || 'caddy';
+  try {
+    execFileSync(candidate, ['version'], { stdio: 'ignore', timeout: 5_000 });
+    return candidate;
+  } catch {
+    return null;
+  }
+})();
+
+/** Detect and start the app's Caddy (created with `caddy: true`), wait until it serves. */
+export async function startCaddy(t: TestApp): Promise<void> {
+  if (!(await t.ctx.caddy.init())) throw new Error('Caddy binary not available');
+  await t.ctx.reconciler.applyProxy();
+  await t.ctx.caddy.start();
+  await waitFor(() => t.ctx.caddy.supervisor.status().state === 'running', 10_000);
 }

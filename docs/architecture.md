@@ -21,7 +21,9 @@ for V2. Decisions with real trade-offs are recorded in [`docs/adr/`](adr/).
                         │   ├─ HostService        proxy host CRUD ➜ ingress + DNS (Reconciler)         │
                         │   ├─ Reconciler         desired state (SQLite) ⇄ actual state (Cloudflare)   │
                         │   ├─ HealthService      tunnel connections + origin reachability probes       │
-                        │   └─ Supervisor ──spawn──▶ cloudflared tunnel run   (child process)           │
+                        │   ├─ Supervisor ──spawn──▶ cloudflared tunnel run   (child process)           │
+                        │   └─ CaddyService ─spawn─▶ caddy run  ◀── unix sockets ── cloudflared          │
+                        │          (load balancer for HTTP hosts, admin API on a unix socket)           │
                         │          ▲ stdout/stderr ➜ ring buffer (2 000 lines) ➜ SSE /api/logs/stream    │
                         │   SQLite (better-sqlite3 + Drizzle)  ➜  /data/burrow.db                        │
                         └───────────────────────────────────────────────────────────────────────────────┘
@@ -30,8 +32,9 @@ for V2. Decisions with real trade-offs are recorded in [`docs/adr/`](adr/).
                     Cloudflare API (tunnels, DNS, zones, Access)       Cloudflare edge
 ```
 
-Everything runs in **one Node.js process** plus **one cloudflared child
-process**. There is no separate init system: Node supervises cloudflared, and
+Everything runs in **one Node.js process** plus its child processes: one
+cloudflared per tunnel whose connector runs in the container, and Caddy for
+HTTP hosts (§7.1). There is no separate init system: Node supervises cloudflared, and
 Docker supervises Node (`restart: unless-stopped` + `HEALTHCHECK`).
 
 ## 2. Repository layout
@@ -249,6 +252,38 @@ stopped ──start()──▶ starting ──first "Registered tunnel connectio
   handled correctly.
 - The binary path is configurable (`CLOUDFLARED_PATH`) so tests can use a fake
   script that prints realistic log lines.
+
+### 7.1 Caddy (several backends per host)
+
+See [ADR 0007](adr/0007-caddy-load-balancer.md) for the reasons.
+
+```
+cloudflared ──unix:/tmp/burrow-caddy/caddy.sock──▶ Caddy ──▶ backend 1, backend 2…
+Burrow ──────unix:/tmp/burrow-caddy/admin.sock───▶ Caddy admin API (POST /load, GET /reverse_proxy/upstreams, GET /metrics)
+```
+
+- `proxy-routing.ts` decides per host: through Caddy (`http`/`https`
+  service, connector in the container, no imported `originRequest` options,
+  Caddy available) or direct, as before. The reconciler writes
+  `unix:<dir>/caddy.sock` as the ingress `service` of the first kind.
+- `caddy-config.ts` builds the whole JSON configuration (one route per host,
+  in ingress order, `host` and `path_regexp` matchers, a final 404). Pure,
+  unit tested, and checked with `caddy validate` during development.
+- `CaddyService.apply()` sends it with `POST /load` under a mutex, skips
+  identical documents and writes it to `caddy.json` for the next start.
+  Host create and update call it **before** writing to SQLite: a refused
+  configuration (`422 PROXY_CONFIG_REJECTED`) saves nothing. Each reconciler
+  pass applies it again from SQLite.
+- Same `Supervisor` as cloudflared, with a Caddy `SupervisedProgram`: ready on
+  `serving initial configuration`, JSON log lines parsed, health check and
+  admin chatter hidden from the log viewer (but used, see below).
+- Live state (`GET /api/hosts/{id}/upstreams`): requests in flight and
+  passive failures from `/reverse_proxy/upstreams`, active health from the
+  `caddy_reverse_proxy_upstreams_healthy` gauge, overridden for 12 s by the
+  latest health check line in Caddy's log (the gauge only refreshes every
+  10 s). A backend with recent passive failures is reported down.
+- The uptime probe of a host with several backends goes through Caddy's
+  socket with the public hostname, so it measures what visitors get.
 
 ## 8. Health
 

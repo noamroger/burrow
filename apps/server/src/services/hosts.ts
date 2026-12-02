@@ -14,6 +14,7 @@ import {
   type ProxyHost,
   type ProxyHostInput,
   type ProxyHostParsedInput,
+  type UpstreamStatusList,
 } from '@burrow/shared';
 import { and, asc, eq, ne } from 'drizzle-orm';
 import type { Logger } from 'pino';
@@ -23,12 +24,16 @@ import { proxyHosts, tunnels, zones, type ProxyHostRow, type TunnelRow } from '.
 import { AppError, errorMessage, errors } from '../lib/errors.js';
 import { nowIso } from '../lib/time.js';
 import { DOCKER_DISCOVERY, diff, type ActorLike, type AuditService } from './audit.js';
+import type { CaddyService } from './caddy.js';
+import { dialAddress } from './caddy-config.js';
 import type { CloudflareService } from './cloudflare.js';
-import type { HealthService } from './health.js';
+import type { HealthService, ProbeTarget } from './health.js';
 import { keyOfRule } from './ingress.js';
 import { isOwnedRecord, tunnelTarget } from './plan.js';
 import type { Reconciler, SyncScopeItem } from './reconciler.js';
 import type { TunnelService } from './tunnel.js';
+import { needsCaddy } from './proxy-routing.js';
+import { hostLoadBalancing, hostUpstreams, resolveBackends } from './upstreams.js';
 
 /** Who owns a host: the user (`manual`) or a container's labels (`docker`). */
 export interface HostOrigin {
@@ -39,6 +44,8 @@ export interface HostOrigin {
 
 export interface HostServiceOptions {
   db: Db;
+  /** Local load balancer, for the live state of the backends. */
+  caddy?: CaddyService;
   reconciler: Reconciler;
   cloudflare: CloudflareService;
   health: HealthService;
@@ -85,6 +92,9 @@ export class HostService {
       tunnelName: tName,
       hostname: row.hostname,
       service: row.service,
+      upstreams: hostUpstreams(row),
+      loadBalancing: hostLoadBalancing(row),
+      proxy: this.opts.reconciler.proxyDecision(row),
       path: row.path,
       enabled: row.enabled,
       options: {
@@ -124,6 +134,8 @@ export class HostService {
       zoneId: row.zoneId,
       ...(row.tunnelId !== null ? { tunnelId: row.tunnelId } : {}),
       service: row.service,
+      upstreams: hostUpstreams(row),
+      loadBalancing: hostLoadBalancing(row),
       path: row.path,
       enabled: row.enabled,
       options: {
@@ -229,13 +241,14 @@ export class HostService {
     hostname: string,
     path: string,
     tunnelId: number | null,
+    current?: ProxyHostRow,
   ) {
     return {
       subdomain: input.subdomain,
       tunnelId,
       zoneId: input.zoneId,
       hostname,
-      service: input.service,
+      ...resolveBackends(input, current),
       path,
       enabled: input.enabled,
       noTlsVerify: input.options.noTLSVerify,
@@ -265,6 +278,24 @@ export class HostService {
     }
   }
 
+  /**
+   * Check a host's backends against how it can be routed, then have Caddy
+   * load the configuration with the change, before anything is saved. Throws
+   * a validation error when the host needs Caddy but cannot use it, and
+   * `PROXY_CONFIG_REJECTED` when Caddy refuses the configuration.
+   */
+  private async prepareProxy(candidate: ProxyHostRow): Promise<void> {
+    const decision = this.opts.reconciler.proxyDecision(candidate);
+    if (decision.mode === 'direct' && needsCaddy(candidate)) {
+      throw errors.validation(
+        `${decision.reason ?? 'This host is published directly.'} Use a single backend without health check.`,
+        { field: 'upstreams' },
+      );
+    }
+    const others = this.rows().filter((r) => r.id !== candidate.id);
+    await this.opts.reconciler.applyProxy([...others, candidate]);
+  }
+
   /** Create a host and publish it. */
   async create(
     input: ProxyHostParsedInput,
@@ -272,10 +303,17 @@ export class HostService {
     origin: HostOrigin = { source: 'manual', ref: null },
   ): Promise<ProxyHost> {
     const { hostname, path } = this.resolve(input);
+    const values = this.values(input, hostname, path, this.resolveTunnel(input));
+    await this.prepareProxy({
+      id: 0,
+      originRequestExtra: {},
+      maintenanceEnabled: false,
+      ...values,
+    } as ProxyHostRow);
     const row = this.opts.db
       .insert(proxyHosts)
       .values({
-        ...this.values(input, hostname, path, this.resolveTunnel(input)),
+        ...values,
         source: origin.source,
         sourceRef: origin.ref,
         syncStatus: 'pending',
@@ -313,10 +351,18 @@ export class HostService {
     const before = this.getRow(id);
     this.assertEditable(before, managed);
     const { hostname, path } = this.resolve(input, id);
+    const values = this.values(
+      input,
+      hostname,
+      path,
+      this.resolveTunnel(input, before.tunnelId),
+      before,
+    );
+    await this.prepareProxy({ ...before, ...values });
     this.opts.db
       .update(proxyHosts)
       .set({
-        ...this.values(input, hostname, path, this.resolveTunnel(input, before.tunnelId)),
+        ...values,
         ...(managed ? { sourceRef: managed.ref } : {}),
         syncStatus: 'pending',
         updatedAt: nowIso(),
@@ -337,7 +383,11 @@ export class HostService {
       throw failure;
     }
     const after = this.getRow(id);
-    const changes = diff(this.toInput(before), this.toInput(after));
+    // A single backend is the service: its change is already listed as `service`.
+    const single = hostUpstreams(before).length === 1 && hostUpstreams(after).length === 1;
+    const changes = diff(this.toInput(before), this.toInput(after)).filter(
+      (c) => !(single && c.field === 'upstreams'),
+    );
     if (changes.length > 0) {
       this.opts.audit.record(actorFor(by, managed), 'host.update', hostname + path, {
         details: { changes },
@@ -519,15 +569,68 @@ export class HostService {
     return removed;
   }
 
+  /** Live state of a host's backends, from Caddy. */
+  async upstreamStatus(id: number): Promise<UpstreamStatusList> {
+    const row = this.getRow(id);
+    const upstreams = hostUpstreams(row);
+    const mode = this.opts.reconciler.proxyDecision(row).mode;
+    const live = mode === 'caddy' ? await this.opts.caddy?.upstreamStates() : null;
+    // One backend without health check: Caddy always calls it healthy, which says nothing.
+    const watched = upstreams.length > 1 || hostLoadBalancing(row).healthCheck.enabled;
+    return {
+      mode,
+      available: !!live,
+      upstreams: upstreams.map((u) => {
+        const address = dialAddressOf(u.url);
+        const state = address ? live?.get(address) : undefined;
+        return {
+          url: u.url,
+          address: address ?? u.url,
+          state: !state ? 'unknown' : state.state === 'up' && !watched ? 'unknown' : state.state,
+          activeRequests: state?.activeRequests ?? 0,
+          fails: state?.fails ?? 0,
+        };
+      }),
+    };
+  }
+
+  /**
+   * What the health probe targets. A host with several backends is probed
+   * through Caddy, like visitors reach it; other hosts at their service.
+   */
+  private probeTarget(row: ProxyHostRow): ProxyHostRow & ProbeTarget {
+    const { caddy } = this.opts;
+    if (
+      !caddy ||
+      hostUpstreams(row).length < 2 ||
+      this.opts.reconciler.proxyDecision(row).mode !== 'caddy'
+    ) {
+      return row;
+    }
+    const literal = /^\^?(\/[\w\-./~]*)/.exec(row.path)?.[1] ?? '/';
+    return {
+      ...row,
+      service: `http://${row.hostname.replace(/^\*\./, 'probe.')}${literal}`,
+      noTlsVerify: false,
+      httpHostHeader: '',
+      originServerName: '',
+      viaSocket: caddy.originService.replace(/^unix:/, ''),
+    };
+  }
+
   /** Probe a host's origin now. */
   async check(id: number): Promise<OriginHealth> {
     const row = this.getRow(id);
-    return this.opts.health.check(id, row);
+    return this.opts.health.check(id, this.probeTarget(row));
   }
 
   /** Probe every enabled host (periodic health job). */
   async checkAll(): Promise<void> {
-    await this.opts.health.checkAll(this.rows().filter((r) => r.enabled));
+    await this.opts.health.checkAll(
+      this.rows()
+        .filter((r) => r.enabled)
+        .map((r) => this.probeTarget(r)),
+    );
   }
 
   private async syncAndGetResult(
@@ -548,7 +651,7 @@ export class HostService {
   private probeLater(id: number): void {
     const row = this.opts.db.select().from(proxyHosts).where(eq(proxyHosts.id, id)).get();
     if (!row || !row.enabled) return;
-    void this.opts.health.check(id, row).catch(() => undefined);
+    void this.opts.health.check(id, this.probeTarget(row)).catch(() => undefined);
   }
 }
 
@@ -580,4 +683,13 @@ function expiry(value: string | null): string | null {
     throw errors.validation('The expiry time must be in the future.', { field: 'expiresAt' });
   }
   return new Date(time).toISOString();
+}
+
+/** `host:port` Caddy dials for a backend URL; null for URLs Caddy does not proxy. */
+function dialAddressOf(url: string): string | null {
+  try {
+    return /^https?:\/\//i.test(url) ? dialAddress(url) : null;
+  } catch {
+    return null;
+  }
 }

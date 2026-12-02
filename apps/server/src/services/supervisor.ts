@@ -5,19 +5,66 @@ import { createInterface } from 'node:readline';
 import type { Logger } from 'pino';
 import { errorMessage } from '../lib/errors.js';
 import { scrubSecrets } from '../lib/scrub.js';
-import { isConnectedLine, parseCloudflaredLine } from './cloudflared-log.js';
+import { isConnectedLine, parseCloudflaredLine, type ParsedLogLine } from './cloudflared-log.js';
 import type { LogBuffer } from './log-buffer.js';
 
 export type SupervisorStatus = TunnelInfo['supervisor'];
 
+/** What a {@link Supervisor} needs to know about the program it keeps alive. */
+export interface SupervisedProgram {
+  /** Name in messages and log lines. */
+  name: 'cloudflared' | 'caddy';
+  /**
+   * Called before every start: command line, extra environment, and secrets
+   * to scrub from the output. Throwing schedules a retry.
+   */
+  prepare: () => Promise<{ args: string[]; env?: Record<string, string>; secrets?: string[] }>;
+  /** Split one output line; null hides it from the log viewer. */
+  parseLine: (raw: string) => ParsedLogLine | null;
+  /** True when a line means the program is ready (state `running`). */
+  isReady: (line: ParsedLogLine) => boolean;
+  /** Arguments that print the version, and how to read it. */
+  versionArgs: string[];
+  parseVersion: (stdout: string) => string | null;
+  /** Sees every line, hidden ones included (Caddy health check results, for instance). */
+  onLine?: (line: ParsedLogLine, raw: string) => void;
+}
+
+/** `cloudflared tunnel run` with the tunnel token in the environment. */
+export function cloudflaredProgram(
+  getToken: () => Promise<string>,
+  metricsAddress = '127.0.0.1:20241',
+): SupervisedProgram {
+  return {
+    name: 'cloudflared',
+    prepare: async () => {
+      const token = await getToken();
+      return {
+        args: ['tunnel', '--no-autoupdate', '--metrics', metricsAddress, 'run'],
+        env: { TUNNEL_TOKEN: token },
+        secrets: [token],
+      };
+    },
+    parseLine: (raw) => parseCloudflaredLine(raw),
+    isReady: (line) => isConnectedLine(line.message),
+    versionArgs: ['--version'],
+    parseVersion: (stdout) => {
+      const m = /version\s+(\S+)/i.exec(stdout);
+      return m ? m[1]! : stdout.trim() || null;
+    },
+  };
+}
+
 export interface SupervisorOptions {
-  /** Path to the cloudflared binary (or a fake script in tests). */
+  /** Path to the binary (or a fake script in tests). */
   binaryPath: string;
-  /** Returns the tunnel run token; called before every start. */
-  getToken: () => Promise<string>;
+  /** The program to run. Default: cloudflared, with `getToken` and `metricsAddress`. */
+  program?: SupervisedProgram;
+  /** cloudflared only: returns the tunnel run token; called before every start. */
+  getToken?: () => Promise<string>;
   logs: LogBuffer;
   logger: Logger;
-  /** `host:port` for cloudflared's metrics / readiness server. */
+  /** cloudflared only: `host:port` for its metrics / readiness server. */
   metricsAddress?: string;
   /** Extra environment variables for the child (tests use this to steer the fake binary). */
   env?: Record<string, string>;
@@ -34,14 +81,15 @@ export interface SupervisorOptions {
 const PRIVATE_ENV = ['BURROW_SECRET'];
 
 /**
- * Runs `cloudflared tunnel run` as a child process and keeps it alive.
+ * Runs a program (`cloudflared tunnel run`, or Caddy) as a child process and
+ * keeps it alive.
  *
  * ```
  * stopped ─start()→ starting ─"Registered tunnel connection"→ running
  *    ▲                 │ exit                                    │ exit
  *    └──── stop() ──── backoff (1s, 2s, 4s … 60s; reset after 5 min healthy)
  * ```
- * `disabled` means Cloudflare is not configured, so there is nothing to run.
+ * `disabled` means there is nothing to run (Cloudflare not configured, no binary).
  *
  * Events: `state` (SupervisorStatus) on every state change.
  */
@@ -58,7 +106,8 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
   private retryTimer: NodeJS.Timeout | null = null;
   private healthyTimer: NodeJS.Timeout | null = null;
   private exitWaiters: Array<() => void> = [];
-  private currentToken: string | null = null;
+  private currentSecrets: string[] = [];
+  private readonly program: SupervisedProgram;
   /** Incremented on every start/stop so stale async work can detect it was superseded. */
   private generation = 0;
 
@@ -73,6 +122,12 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
     this.maxMs = opts.backoff?.maxMs ?? 60_000;
     this.resetAfterMs = opts.backoff?.resetAfterMs ?? 5 * 60_000;
     this.killTimeoutMs = opts.killTimeoutMs ?? 10_000;
+    this.program =
+      opts.program ??
+      cloudflaredProgram(
+        opts.getToken ?? (() => Promise.reject(new Error('No token source'))),
+        opts.metricsAddress,
+      );
   }
 
   /** Current status, as returned by `GET /api/tunnel`. */
@@ -93,19 +148,23 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
     this.version = version;
   }
 
-  /** Run `cloudflared --version` and remember the result. Never throws. */
+  /** Run `<binary> --version` (or the program's equivalent) and remember the result. Never throws. */
   async detectVersion(): Promise<string | null> {
     this.version = await new Promise<string | null>((resolve) => {
-      execFile(this.opts.binaryPath, ['--version'], { timeout: 5_000 }, (err, stdout) => {
-        if (err) return resolve(null);
-        const m = /version\s+(\S+)/i.exec(stdout);
-        resolve(m ? m[1]! : stdout.trim() || null);
-      });
+      execFile(
+        this.opts.binaryPath,
+        this.program.versionArgs,
+        { timeout: 5_000 },
+        (err, stdout) => {
+          if (err) return resolve(null);
+          resolve(this.program.parseVersion(stdout));
+        },
+      );
     });
     return this.version;
   }
 
-  /** Start cloudflared (no-op if it is already running or starting). */
+  /** Start the program (no-op if it is already running or starting). */
   async start(): Promise<void> {
     if (this.wanted && (this.child || this.state === 'starting' || this.state === 'backoff'))
       return;
@@ -115,7 +174,7 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
     await this.spawnChild(this.generation);
   }
 
-  /** Stop cloudflared: SIGTERM, then SIGKILL after the kill timeout. */
+  /** Stop the program: SIGTERM, then SIGKILL after the kill timeout. */
   async stop(nextState: 'stopped' | 'disabled' = 'stopped'): Promise<void> {
     this.wanted = false;
     this.generation++;
@@ -131,7 +190,7 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
     await this.start();
   }
 
-  /** Mark as disabled (Cloudflare not configured) and stop any running process. */
+  /** Mark as disabled (nothing to run) and stop any running process. */
   disable(): Promise<void> {
     return this.stop('disabled');
   }
@@ -149,41 +208,33 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
   }
 
   private scrub(text: string): string {
-    const known = [...(this.opts.knownSecrets?.() ?? [])];
-    if (this.currentToken) known.push(this.currentToken);
+    const known = [...(this.opts.knownSecrets?.() ?? []), ...this.currentSecrets];
     return scrubSecrets(text, known);
   }
 
   private async spawnChild(generation: number): Promise<void> {
     this.nextRetryAt = null;
     this.setState('starting');
+    const name = this.program.name;
 
-    let token: string;
+    let prepared: Awaited<ReturnType<SupervisedProgram['prepare']>>;
     try {
-      token = await this.opts.getToken();
+      prepared = await this.program.prepare();
     } catch (err) {
       if (generation !== this.generation) return;
-      this.log('error', `Could not get the tunnel token: ${this.scrub(errorMessage(err))}`);
+      const what = name === 'cloudflared' ? 'get the tunnel token' : `prepare ${name}`;
+      this.log('error', `Could not ${what}: ${this.scrub(errorMessage(err))}`);
       this.scheduleRestart(generation);
       return;
     }
     if (generation !== this.generation) return;
-    this.currentToken = token;
+    this.currentSecrets = prepared.secrets ?? [];
 
-    const env: NodeJS.ProcessEnv = { ...process.env, ...this.opts.env, TUNNEL_TOKEN: token };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...this.opts.env, ...prepared.env };
     for (const key of PRIVATE_ENV) delete env[key];
 
-    const args = [
-      'tunnel',
-      '--no-autoupdate',
-      '--metrics',
-      this.opts.metricsAddress ?? '127.0.0.1:20241',
-      'run',
-    ];
-    this.log(
-      'info',
-      `Starting cloudflared${this.attempt > 0 ? ` (attempt ${this.attempt + 1})` : ''}`,
-    );
+    const args = prepared.args;
+    this.log('info', `Starting ${name}${this.attempt > 0 ? ` (attempt ${this.attempt + 1})` : ''}`);
 
     const child = spawn(this.opts.binaryPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.child = child;
@@ -192,13 +243,24 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
 
     const onLine = (raw: string) => {
       if (!raw.trim()) return;
-      const parsed = parseCloudflaredLine(this.scrub(raw));
+      const clean = this.scrub(raw);
+      const parsed = this.program.parseLine(clean);
+      if (!parsed) return;
+      this.program.onLine?.(parsed, clean);
       const tunnel = this.opts.label?.();
-      this.opts.logs.push({ ...parsed, source: 'cloudflared', tunnel });
-      // Mirror to the process log so `docker logs` shows the tunnel too.
-      const pinoLevel = parsed.level === 'fatal' ? 'error' : parsed.level;
-      this.opts.logger[pinoLevel]({ source: 'cloudflared', tunnel }, parsed.message);
-      if (this.child === child && this.state === 'starting' && isConnectedLine(parsed.message)) {
+      if (!parsed.hidden) {
+        this.opts.logs.push({
+          time: parsed.time,
+          level: parsed.level,
+          message: parsed.message,
+          source: name,
+          tunnel,
+        });
+        // Mirror to the process log so `docker logs` shows it too.
+        const pinoLevel = parsed.level === 'fatal' ? 'error' : parsed.level;
+        this.opts.logger[pinoLevel]({ source: name, tunnel }, parsed.message);
+      }
+      if (this.child === child && this.state === 'starting' && this.program.isReady(parsed)) {
         this.setState('running');
         this.healthyTimer = setTimeout(() => {
           this.attempt = 0;
@@ -225,7 +287,7 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
       else
         this.log(
           this.wanted ? 'warn' : 'info',
-          `cloudflared exited (${signal ? `signal ${signal}` : `code ${code}`})`,
+          `${name} exited (${signal ? `signal ${signal}` : `code ${code}`})`,
         );
 
       if (this.wanted && generation === this.generation) this.scheduleRestart(generation);
@@ -240,7 +302,7 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
     this.restarts++;
     this.nextRetryAt = new Date(Date.now() + delay).toISOString();
     this.setState('backoff');
-    this.log('info', `Restarting cloudflared in ${Math.round(delay / 100) / 10}s`);
+    this.log('info', `Restarting ${this.program.name} in ${Math.round(delay / 100) / 10}s`);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (this.wanted && generation === this.generation) void this.spawnChild(generation);
@@ -266,7 +328,7 @@ export class Supervisor extends EventEmitter<{ state: [SupervisorStatus] }> {
       if (child.exitCode === null && child.signalCode === null) {
         this.log(
           'warn',
-          `cloudflared did not stop within ${this.killTimeoutMs / 1000}s, killing it`,
+          `${this.program.name} did not stop within ${this.killTimeoutMs / 1000}s, killing it`,
         );
         child.kill('SIGKILL');
       }
