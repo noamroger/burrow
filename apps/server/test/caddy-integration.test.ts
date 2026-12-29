@@ -4,8 +4,13 @@
  * Skipped when no Caddy binary is available (see CADDY_BIN in helpers).
  */
 import type { ProxyHost, UpstreamStatusList } from '@burrow/shared';
-import { createServer, request, type Server } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { connect, type AddressInfo, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   apiFor,
@@ -80,6 +85,25 @@ afterEach(async () => {
   backends = [];
   if (t) await t.close();
 });
+
+/** A throwaway self-signed certificate. */
+function selfSignedCert(): { key: Buffer; cert: Buffer } {
+  const dir = mkdtempSync(join(tmpdir(), 'burrow-cert-'));
+  try {
+    const key = join(dir, 'key.pem');
+    const cert = join(dir, 'cert.pem');
+    execFileSync(
+      'openssl',
+      // prettier-ignore
+      ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=backend.test', '-keyout', key, '-out', cert],
+      { stdio: 'ignore' },
+    );
+    return { key: readFileSync(key), cert: readFileSync(cert) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 /** A visitor's request, as cloudflared forwards it to Caddy's socket. */
 function visit(
@@ -310,5 +334,68 @@ describe.skipIf(!CADDY_BIN)('load balancing through a real Caddy', () => {
     socket.write('ping-through-caddy');
     await waitFor(() => received.join('').includes('ping-through-caddy'), 5_000);
     socket.destroy();
+  });
+
+  it('sends the public Host to a self-signed https backend, also on websocket upgrades', async () => {
+    const s = await setupConfigured(t);
+    const api = apiFor(t, s);
+    const upgradeHosts: Array<string | undefined> = [];
+    const server = createHttpsServer(selfSignedCert(), (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ host: req.headers.host }));
+    });
+    server.on('upgrade', (req: IncomingMessage, socket: Socket) => {
+      upgradeHosts.push(req.headers.host);
+      socket.end(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const created = await api('POST', '/api/hosts', {
+        subdomain: 'secure',
+        zoneId: s.zoneId,
+        upstreams: [{ url: `https://127.0.0.1:${port}` }],
+        options: { noTLSVerify: true },
+      });
+      expect(created.statusCode).toBe(201);
+
+      const answer = await visit('secure.example.com');
+      const upgradeStatus = await new Promise<number | undefined>((resolve, reject) => {
+        const req = request({
+          socketPath: t.ctx.caddy.originService.replace(/^unix:/, ''),
+          path: '/socket',
+          headers: {
+            host: 'secure.example.com',
+            connection: 'Upgrade',
+            upgrade: 'websocket',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          },
+          agent: false,
+        });
+        req.on('upgrade', (res, socket) => {
+          socket.destroy();
+          resolve(res.statusCode);
+        });
+        req.on('response', (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+      expect(answer.status).toBe(200);
+      expect(upgradeStatus).toBe(101);
+      expect({ request: answer.body.host, upgrade: upgradeHosts }).toEqual({
+        request: 'secure.example.com',
+        upgrade: ['secure.example.com'],
+      });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

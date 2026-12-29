@@ -124,10 +124,12 @@ export function reverseProxyHandler(host: CaddyHost, cookieSecret: string): Json
     if (host.originServerName) tls.server_name = host.originServerName;
     handler.transport = { protocol: 'http', tls };
   }
-  if (host.httpHostHeader) {
-    // Caddy keeps the incoming Host by default; this replaces it (and sends
-    // the original one as X-Forwarded-Host, like cloudflared does).
-    handler.headers = { request: { set: { Host: [host.httpHostHeader] } } };
+  // Since 2.11, Caddy rewrites Host to the upstream address for https
+  // backends. Keep the public hostname, as for http backends and as the
+  // README documents, unless an override is set.
+  const hostHeader = host.httpHostHeader || (isHttps(host) ? '{http.request.hostport}' : '');
+  if (hostHeader) {
+    handler.headers = { request: { set: { Host: [hostHeader] } } };
   }
   return handler;
 }

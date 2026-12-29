@@ -199,6 +199,25 @@ describe('Caddy configuration', () => {
       expect(handlerOf(host({ noTlsVerify: true }))).not.toHaveProperty('transport');
     });
 
+    it('keeps the public Host header for https backends', () => {
+      const h = host({ upstreams: [{ url: 'https://nas.lan:8443', weight: 1 }] });
+      expect(handlerOf(h).headers).toEqual({
+        request: { set: { Host: ['{http.request.hostport}'] } },
+      });
+    });
+
+    it('prefers the Host override for https backends', () => {
+      const h = host({
+        upstreams: [{ url: 'https://nas.lan:8443', weight: 1 }],
+        httpHostHeader: 'nas.lan',
+      });
+      expect(handlerOf(h).headers).toEqual({ request: { set: { Host: ['nas.lan'] } } });
+    });
+
+    it('leaves the headers of http backends alone without an override', () => {
+      expect(handlerOf(host())).not.toHaveProperty('headers');
+    });
+
     it('replaces the Host header when asked', () => {
       expect(handlerOf(host({ httpHostHeader: 'nas.lan' })).headers).toEqual({
         request: { set: { Host: ['nas.lan'] } },
