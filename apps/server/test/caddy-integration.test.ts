@@ -151,6 +151,9 @@ describe.skipIf(!CADDY_BIN)('load balancing through a real Caddy', () => {
       loadBalancing: { policy: 'round_robin' },
     });
     expect(res.statusCode).toBe(201);
+    // The uptime check that follows a creation goes through Caddy and takes a turn.
+    const id = res.json<ProxyHost>().id;
+    await waitFor(() => t.ctx.health.get(id).state !== 'unknown', 5_000);
 
     const answers = await visits('web.example.com', 9);
     expect(answers.every((a) => a.status === 200)).toBe(true);
